@@ -310,8 +310,9 @@ router.post('/getPost', async (req, res) => {
       text: p.posts.text,
       parentUri: p.posts.parentUri || undefined,
       rootUri: p.posts.rootUri || undefined,
-      embed: p.posts.embed,
-      facets: p.posts.facets,
+      embed: (p.posts.embed as Record<string, unknown> | null) || undefined,
+      facets:
+        (p.posts.facets as Array<Record<string, unknown>> | null) || undefined,
       likeCount: p.post_aggregations.likeCount,
       repostCount: p.post_aggregations.repostCount,
       replyCount: p.post_aggregations.replyCount,
@@ -351,8 +352,9 @@ router.post('/getPosts', async (req, res) => {
       text: p.posts.text,
       parentUri: p.posts.parentUri || undefined,
       rootUri: p.posts.rootUri || undefined,
-      embed: p.posts.embed,
-      facets: p.posts.facets,
+      embed: (p.posts.embed as Record<string, unknown> | null) || undefined,
+      facets:
+        (p.posts.facets as Array<Record<string, unknown>> | null) || undefined,
       likeCount: p.post_aggregations.likeCount,
       repostCount: p.post_aggregations.repostCount,
       replyCount: p.post_aggregations.replyCount,

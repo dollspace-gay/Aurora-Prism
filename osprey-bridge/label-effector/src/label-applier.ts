@@ -62,41 +62,32 @@ export class LabelApplier {
         await client.query('BEGIN');
 
         try {
-          // Find ALL existing positive labels for this (src, subject, val) tuple
-          const existingLabels = await client.query(
-            `SELECT uri FROM labels 
-             WHERE src = $1 AND subject = $2 AND val = $3 AND neg = false`,
-            [this.ospreyLabelerDid, label.uri, label.val]
+          const negationLabelUri = `at://${this.ospreyLabelerDid}/com.atproto.label.label/neg-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+
+          // Insert an explicit negation label record (preserves ATProto label negation semantics
+          // and satisfies label_events.label_uri REFERENCES labels(uri) ON DELETE CASCADE)
+          await client.query(
+            `INSERT INTO labels (uri, src, subject, val, neg, created_at, indexed_at)
+             VALUES ($1, $2, $3, $4, true, $5, NOW())`,
+            [
+              negationLabelUri,
+              this.ospreyLabelerDid,
+              label.uri,
+              label.val,
+              createdAt,
+            ]
           );
 
-          if (existingLabels.rows.length > 0) {
-            // Delete ALL matching labels
-            const deleteResult = await client.query(
-              `DELETE FROM labels 
-               WHERE src = $1 AND subject = $2 AND val = $3 AND neg = false
-               RETURNING uri`,
-              [this.ospreyLabelerDid, label.uri, label.val]
-            );
+          await client.query(
+            `INSERT INTO label_events (label_uri, action, created_at)
+             VALUES ($1, $2, NOW())`,
+            [negationLabelUri, 'deleted']
+          );
 
-            // Create deletion events for each removed label
-            for (const row of deleteResult.rows) {
-              await client.query(
-                `INSERT INTO label_events (label_uri, action, timestamp)
-                 VALUES ($1, $2, NOW())`,
-                [row.uri, 'deleted']
-              );
-            }
-
-            const count = deleteResult.rows.length;
-            console.log(
-              `[LABEL] Removed ${count} existing label(s): ${label.val} → ${label.uri}`
-            );
-            this.labelsNegated += count;
-          } else {
-            console.log(
-              `[LABEL] No existing labels to negate: ${label.val} → ${label.uri}`
-            );
-          }
+          console.log(
+            `[LABEL] Recorded negation label ${negationLabelUri}: ${label.val} → ${label.uri}`
+          );
+          this.labelsNegated++;
 
           await client.query('COMMIT');
         } catch (error) {
@@ -107,42 +98,55 @@ export class LabelApplier {
         console.log(`[LABEL] Applying label ${label.val} to ${label.uri}`);
 
         // Generate label URI (unique identifier)
-        const labelUri = `at://${this.ospreyLabelerDid}/app.bsky.labeler.label/${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        const labelUri = `at://${this.ospreyLabelerDid}/com.atproto.label.label/${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
-        // Check if label already exists (prevent duplicates)
+        // Check if an active (un-negated) label already exists
         const existing = await client.query(
-          `SELECT uri FROM labels 
-           WHERE src = $1 AND subject = $2 AND val = $3 AND neg = false
+          `SELECT l.uri FROM labels l
+           WHERE l.src = $1 AND l.subject = $2 AND l.val = $3 AND l.neg = false
+             AND NOT EXISTS (
+               SELECT 1 FROM labels n
+               WHERE n.src = l.src AND n.subject = l.subject AND n.val = l.val
+                 AND n.neg = true AND n.created_at >= l.created_at
+             )
            LIMIT 1`,
           [this.ospreyLabelerDid, label.uri, label.val]
         );
 
         if (existing.rows.length > 0) {
           console.log(
-            `[LABEL] Label already exists: ${label.val} → ${label.uri}`
+            `[LABEL] Active label already exists: ${label.val} → ${label.uri}`
           );
           return;
         }
 
-        // Insert new label
-        await client.query(
-          `INSERT INTO labels (uri, src, subject, val, neg, created_at, indexed_at)
-           VALUES ($1, $2, $3, $4, false, $5, NOW())`,
-          [
-            labelUri,
-            this.ospreyLabelerDid, // Use Osprey labeler DID as source
-            label.uri, // Subject (post/account URI)
-            label.val, // Label value
-            createdAt, // Original creation time
-          ]
-        );
+        await client.query('BEGIN');
+        try {
+          // Insert new label
+          await client.query(
+            `INSERT INTO labels (uri, src, subject, val, neg, created_at, indexed_at)
+             VALUES ($1, $2, $3, $4, false, $5, NOW())`,
+            [
+              labelUri,
+              this.ospreyLabelerDid, // Use Osprey labeler DID as source
+              label.uri, // Subject (post/account URI)
+              label.val, // Label value
+              createdAt, // Original creation time
+            ]
+          );
 
-        // Create label event for real-time broadcasting
-        await client.query(
-          `INSERT INTO label_events (label_uri, action, timestamp)
-           VALUES ($1, $2, NOW())`,
-          [labelUri, 'created']
-        );
+          // Create label event for real-time broadcasting (schema column is created_at)
+          await client.query(
+            `INSERT INTO label_events (label_uri, action, created_at)
+             VALUES ($1, $2, NOW())`,
+            [labelUri, 'created']
+          );
+
+          await client.query('COMMIT');
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        }
 
         console.log(
           `[LABEL] Successfully applied label: ${label.val} → ${label.uri}`

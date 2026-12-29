@@ -5,6 +5,7 @@
 
 import type { Request, Response } from 'express';
 import { storage } from '../../../storage';
+import { labelService } from '../../label';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
 import {
@@ -21,8 +22,10 @@ import { getProfiles } from '../utils/profile-builder';
 export async function getServices(req: Request, res: Response): Promise<void> {
   try {
     const params = getLabelerServicesSchema.parse(req.query);
+    const acceptedSources = (
+      req as Request & { acceptedLabelerDids?: Set<string> }
+    ).acceptedLabelerDids;
 
-    // Get all labeler services for the requested DIDs
     const allServices = await Promise.all(
       params.dids.map(async (did: string) => {
         const services = await storage.getLabelerServicesByCreator(did);
@@ -30,14 +33,13 @@ export async function getServices(req: Request, res: Response): Promise<void> {
       })
     );
 
-    // Flatten array of arrays
     const services = allServices.flat() as {
       uri: string;
       cid: string;
       creatorDid: string;
       likeCount: number;
       indexedAt: Date;
-      policies?: unknown;
+      policies?: { labelValues?: string[]; labelValueDefinitions?: unknown[] };
     }[];
 
     if (services.length === 0) {
@@ -45,76 +47,85 @@ export async function getServices(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    // Batch fetch all creator profiles
     const creatorDids = [...new Set(services.map((s) => s.creatorDid))];
     const creatorProfiles = await getProfiles(creatorDids, req);
-
-    // Create map for quick lookup
     const profileMap = new Map(creatorProfiles.map((p) => [p.did, p]));
 
-    // Batch fetch labels for all services
     const serviceUris = services.map((s) => s.uri);
-    const allLabels = await storage.getLabelsForSubjects(serviceUris);
+    const activeLabelsMap = await labelService.getActiveLabelsForSubjects(
+      serviceUris,
+      acceptedSources
+    );
 
-    // Create labels map
-    const labelsMap = new Map<string, typeof allLabels>();
-    allLabels.forEach((label) => {
-      const existing = labelsMap.get(label.subject) || [];
-      existing.push(label);
-      labelsMap.set(label.subject, existing);
-    });
-
-    // Build views
     const views = services
       .map((service) => {
-        const creatorProfile = profileMap.get(service.creatorDid);
-        if (!creatorProfile) {
-          console.warn(
-            `[XRPC] Skipping labeler service ${service.uri} - creator ${service.creatorDid} profile not found`
-          );
+        const creatorDetailed = profileMap.get(service.creatorDid);
+        if (!creatorDetailed) {
           return null;
         }
 
-        const view: {
-          uri: string;
-          cid: string;
-          creator: typeof creatorProfile;
-          likeCount: number;
-          indexedAt: string;
-          policies?: unknown;
-          labels?: Array<{
-            src: string;
-            uri: string;
-            val: string;
-            cts: string;
-            neg?: boolean;
-          }>;
-        } = {
-          uri: service.uri,
-          cid: service.cid,
-          creator: creatorProfile, // Full profileView
-          likeCount: service.likeCount || 0,
-          indexedAt: service.indexedAt.toISOString(),
+        const creatorView: Record<string, unknown> = {
+          $type: 'app.bsky.actor.defs#profileView',
+          did: creatorDetailed.did,
+          handle: creatorDetailed.handle,
+          ...(creatorDetailed.displayName
+            ? { displayName: creatorDetailed.displayName }
+            : {}),
+          ...(creatorDetailed.description
+            ? { description: creatorDetailed.description }
+            : {}),
+          ...(creatorDetailed.avatar ? { avatar: creatorDetailed.avatar } : {}),
+          ...(creatorDetailed.associated
+            ? { associated: creatorDetailed.associated }
+            : {}),
+          ...(creatorDetailed.indexedAt
+            ? { indexedAt: creatorDetailed.indexedAt }
+            : {}),
+          ...(creatorDetailed.createdAt
+            ? { createdAt: creatorDetailed.createdAt }
+            : {}),
+          ...(creatorDetailed.viewer ? { viewer: creatorDetailed.viewer } : {}),
+          ...(Array.isArray(creatorDetailed.labels)
+            ? { labels: creatorDetailed.labels }
+            : {}),
         };
 
-        // Add policies (required for detailed view, optional for basic view)
-        if (params.detailed && service.policies) {
-          view.policies = service.policies;
+        const serviceLabels = activeLabelsMap.get(service.uri) || [];
+        const formattedLabels = serviceLabels.map((l) =>
+          labelService.formatLabelView(l)
+        );
+
+        if (params.detailed) {
+          const rawPolicies = service.policies || { labelValues: [] };
+          const policies = {
+            labelValues: Array.isArray(rawPolicies.labelValues)
+              ? rawPolicies.labelValues
+              : [],
+            ...(Array.isArray(rawPolicies.labelValueDefinitions)
+              ? { labelValueDefinitions: rawPolicies.labelValueDefinitions }
+              : {}),
+          };
+          return {
+            $type: 'app.bsky.labeler.defs#labelerViewDetailed',
+            uri: service.uri,
+            cid: service.cid,
+            creator: creatorView,
+            policies,
+            likeCount: service.likeCount || 0,
+            indexedAt: service.indexedAt.toISOString(),
+            labels: formattedLabels,
+          };
         }
 
-        // Add labels
-        const serviceLabels = labelsMap.get(service.uri);
-        if (serviceLabels && serviceLabels.length > 0) {
-          view.labels = serviceLabels.map((label) => ({
-            src: label.src,
-            uri: label.subject,
-            val: label.val,
-            cts: label.createdAt.toISOString(),
-            ...(label.neg && { neg: true }),
-          }));
-        }
-
-        return view;
+        return {
+          $type: 'app.bsky.labeler.defs#labelerView',
+          uri: service.uri,
+          cid: service.cid,
+          creator: creatorView,
+          likeCount: service.likeCount || 0,
+          indexedAt: service.indexedAt.toISOString(),
+          labels: formattedLabels,
+        };
       })
       .filter(Boolean);
 
@@ -127,23 +138,29 @@ export async function getServices(req: Request, res: Response): Promise<void> {
 /**
  * Get video job status
  * GET /xrpc/app.bsky.video.getJobStatus
- *
- * NOTE: This endpoint is for video processing services, not AppView.
- * Per ATProto architecture, video processing is handled by dedicated video services
- * (e.g., video.bsky.app) that manage video transcoding, storage, and job tracking.
- *
- * AppView aggregates public data but does not process videos or maintain video job state.
- * Users should interact with video services directly or via PDS proxy using service auth.
  */
 export async function getJobStatus(req: Request, res: Response): Promise<void> {
   try {
-    getJobStatusSchema.parse(req.query);
+    const params = getJobStatusSchema.parse(req.query);
+    const job = await storage.getVideoJob(params.jobId);
+    if (job) {
+      res.json({
+        jobStatus: {
+          jobId: job.jobId,
+          did: job.userDid,
+          state: job.state,
+          progress: job.progress,
+          ...(job.blobRef ? { blob: job.blobRef } : {}),
+          ...(job.error ? { error: job.error } : {}),
+        },
+      });
+      return;
+    }
 
     res.status(501).json({
       error: 'NotImplemented',
       message:
         'This endpoint is for video processing services, not AppView. ' +
-        'Video processing (upload, transcoding, job tracking) is handled by dedicated video services. ' +
         'Please use a video service endpoint (e.g., video.bsky.app) directly or via PDS proxy with service auth.',
     });
   } catch (error) {
@@ -154,13 +171,6 @@ export async function getJobStatus(req: Request, res: Response): Promise<void> {
 /**
  * Get video upload limits
  * GET /xrpc/app.bsky.video.getUploadLimits
- *
- * NOTE: This endpoint is for video processing services, not AppView.
- * Per ATProto architecture, video upload quotas and limits are managed by dedicated
- * video services (e.g., video.bsky.app) that handle video processing and storage.
- *
- * AppView aggregates public data but does not manage user-specific video upload quotas.
- * Users should check upload limits via video service endpoint or via PDS proxy with service auth.
  */
 export async function getUploadLimits(
   req: Request,
@@ -174,7 +184,6 @@ export async function getUploadLimits(
       error: 'NotImplemented',
       message:
         'This endpoint is for video processing services, not AppView. ' +
-        'Video upload limits are managed by dedicated video services. ' +
         'Please use a video service endpoint (e.g., video.bsky.app) directly or via PDS proxy with service auth.',
     });
   } catch (error) {
@@ -195,13 +204,11 @@ export async function sendInteractions(
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
-    // Record basic metrics; future: persist interactions for ranking signals
     const { metricsService } = await import('../../metrics');
     for (const _ of body.interactions) {
       metricsService.recordApiRequest();
     }
 
-    // AT Protocol spec: return empty object
     res.json({});
   } catch (error) {
     handleError(res, error, 'sendInteractions');

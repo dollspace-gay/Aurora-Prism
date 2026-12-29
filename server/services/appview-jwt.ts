@@ -9,6 +9,9 @@ import jwt from 'jsonwebtoken';
 import fs from 'fs';
 import crypto from 'crypto';
 import { fromString, toString, concat } from 'uint8arrays';
+import { base58btc } from 'multiformats/bases/base58';
+import { varint } from 'multiformats';
+import * as jose from 'jose';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { p256 } from '@noble/curves/p256';
 import { sha256 } from '@noble/hashes/sha256';
@@ -457,8 +460,6 @@ export class AppViewJWTService {
         // Uncompressed public key format: 0x04 || x || y
         publicKeyBytes = concat([new Uint8Array([0x04]), x, y]);
       } else if (method.publicKeyMultibase) {
-        const { base58btc } = require('multiformats/bases/base58');
-        const { varint } = require('multiformats');
         const multicodecBytes = base58btc.decode(method.publicKeyMultibase);
         const [codec, bytesRead] = varint.decode(multicodecBytes);
         if (codec !== 0xe7) throw new Error('Key is not ES256K');
@@ -507,10 +508,6 @@ export class AppViewJWTService {
     token: string
   ): Promise<boolean> {
     try {
-      const { base58btc } = require('multiformats/bases/base58');
-      const { varint } = require('multiformats');
-      const jose = require('jose');
-
       // Use jose for ES256, which is well-supported
       const getKey = async () => {
         if (method.publicKeyJwk) {

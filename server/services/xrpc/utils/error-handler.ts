@@ -22,6 +22,27 @@ export function handleError(
     return;
   }
 
+  if (
+    error instanceof Error &&
+    (error.name === 'CursorValidationError' ||
+      error.name === 'InvalidSearchCursorError')
+  ) {
+    res.status(400).json({
+      error: 'InvalidRequest',
+      message: error.message,
+    });
+    return;
+  }
+
+  const pgCode = (error as { code?: string })?.code;
+  if (pgCode === '22007' || pgCode === '22008' || pgCode === '22P02') {
+    res.status(400).json({
+      error: 'InvalidRequest',
+      message: 'Malformed cursor or parameter format',
+    });
+    return;
+  }
+
   // A simple check for a custom not found error or similar
   if (error instanceof Error && error.message.includes('NotFound')) {
     res.status(404).json({ error: 'NotFound', message: error.message });

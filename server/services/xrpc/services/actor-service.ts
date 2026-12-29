@@ -25,8 +25,25 @@ import { onDemandBackfill } from '../../on-demand-backfill';
 export async function getProfile(req: Request, res: Response): Promise<void> {
   try {
     const params = getProfileSchema.parse(req.query);
+    const actor = params.actor;
 
-    // Use legacy API's _getProfiles helper for complex profile serialization
+    // Check if account exists locally and is inactive/takendown before building view
+    const localUser = actor.startsWith('did:')
+      ? await storage.getUser(actor)
+      : await storage.getUserByHandle(actor.toLowerCase());
+
+    if (localUser && (localUser as { active?: boolean }).active === false) {
+      const status = (localUser as { status?: string | null }).status;
+      const isTakedown = status === 'takendown' || status === 'suspended';
+      res.status(400).json({
+        error: isTakedown ? 'AccountTakedown' : 'AccountDeactivated',
+        message: isTakedown
+          ? 'Account has been suspended or taken down'
+          : 'Account is deactivated',
+      });
+      return;
+    }
+
     const profiles = await buildProfiles([params.actor], req);
 
     if (profiles.length === 0) {

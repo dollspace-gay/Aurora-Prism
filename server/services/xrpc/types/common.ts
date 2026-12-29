@@ -115,9 +115,7 @@ export interface ContentFilterSettings {
  * Feed algorithm types
  */
 export type FeedAlgorithm =
-  | 'reverse-chronological'
-  | 'at-protocol-popular'
-  | 'custom';
+  'reverse-chronological' | 'at-protocol-popular' | 'custom';
 
 /**
  * Video upload limits
@@ -202,10 +200,7 @@ export type PushPlatform = 'ios' | 'android' | 'web';
  * Image format types for CDN
  */
 export type ImageFormat =
-  | 'avatar'
-  | 'banner'
-  | 'feed_thumbnail'
-  | 'feed_fullsize';
+  'avatar' | 'banner' | 'feed_thumbnail' | 'feed_fullsize';
 
 /**
  * Type guard utilities
@@ -235,8 +230,7 @@ export function isDefined<T>(value: T | undefined | null): value is T {
  * Result type for operations that can fail
  */
 export type Result<T, E = Error> =
-  | { ok: true; value: T }
-  | { ok: false; error: E };
+  { ok: true; value: T } | { ok: false; error: E };
 
 /**
  * Async result type

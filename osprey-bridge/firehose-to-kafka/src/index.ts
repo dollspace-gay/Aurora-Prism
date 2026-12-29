@@ -182,9 +182,7 @@ class FirehoseKafkaBridge {
 // Main execution
 async function main() {
   const adapterType = (process.env.ADAPTER_TYPE || 'firehose') as
-    | 'firehose'
-    | 'redis'
-    | 'direct';
+    'firehose' | 'redis' | 'direct';
 
   const config: BridgeConfig = {
     adapter: {

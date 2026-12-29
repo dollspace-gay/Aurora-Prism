@@ -135,11 +135,7 @@ export interface ThreadgateView {
  */
 
 export type EmbedView =
-  | ImagesView
-  | ExternalView
-  | RecordView
-  | RecordWithMediaView
-  | VideoView;
+  ImagesView | ExternalView | RecordView | RecordWithMediaView | VideoView;
 
 export interface ImagesView {
   $type: 'app.bsky.embed.images#view';

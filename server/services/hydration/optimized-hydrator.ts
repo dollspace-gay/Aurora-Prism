@@ -731,6 +731,47 @@ export class OptimizedHydrator {
   }
 
   /**
+   * Invalidate cached hydration entries for a specific post
+   */
+  async invalidatePost(postUri: string, viewerDid?: string): Promise<void> {
+    this.embedResolver.clearCache();
+    this.requestCache.clear();
+    if (!this.redis) return;
+
+    try {
+      const keysToDelete = [this.buildCacheKey(postUri)];
+      if (viewerDid) {
+        keysToDelete.push(this.buildCacheKey(postUri, viewerDid));
+      }
+      let cursor = '0';
+      const pattern = `hydration:post:${postUri}:*`;
+      do {
+        const [nextCursor, found] = await this.redis.scan(
+          cursor,
+          'MATCH',
+          pattern,
+          'COUNT',
+          100
+        );
+        cursor = nextCursor;
+        if (found.length > 0) {
+          keysToDelete.push(...found);
+        }
+      } while (cursor !== '0');
+
+      const uniqueKeys = Array.from(new Set(keysToDelete));
+      if (uniqueKeys.length > 0) {
+        await this.redis.del(...uniqueKeys);
+      }
+    } catch (error) {
+      console.error(
+        `[OPTIMIZED_HYDRATION] Error invalidating cache for ${postUri}:`,
+        error
+      );
+    }
+  }
+
+  /**
    * Clear all caches
    */
   async clearCache() {

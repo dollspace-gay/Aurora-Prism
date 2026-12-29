@@ -11,8 +11,13 @@ const isNeon =
   databaseUrl.includes('neon.') ||
   databaseUrl.includes('pooler.supabase.com');
 
+interface QueryablePool {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- PostgreSQL query result rows are shaped per query
+  query<T = any>(queryText: string, values?: unknown[]): Promise<{ rows: T[] }>;
+}
+
 // Create appropriate pool based on database type
-let schemaPool: NeonPool | PgPool;
+let schemaPool: QueryablePool;
 
 if (isNeon) {
   // Configure WebSocket for Neon (required for serverless)

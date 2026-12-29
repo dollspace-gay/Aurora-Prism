@@ -58,11 +58,7 @@ export interface ReplyRef {
  * Post embed types
  */
 export type PostEmbed =
-  | ImagesEmbed
-  | ExternalEmbed
-  | RecordEmbed
-  | RecordWithMediaEmbed
-  | VideoEmbed;
+  ImagesEmbed | ExternalEmbed | RecordEmbed | RecordWithMediaEmbed | VideoEmbed;
 
 export interface ImagesEmbed {
   $type: 'app.bsky.embed.images';

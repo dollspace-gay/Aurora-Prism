@@ -684,17 +684,9 @@ export class DIDResolver {
   private async resolveWebDID(did: string): Promise<DIDDocument | null> {
     try {
       return await this.retryWithBackoff(async () => {
-        // Extract domain from did:web:example.com format
-        // Support both simple domain (did:web:example.com) and path-based (did:web:example.com:path:to:did)
-        const didParts = did.replace('did:web:', '').split(':');
-        const domain = didParts[0];
-        const path =
-          didParts.length > 1 ? '/' + didParts.slice(1).join('/') : '';
-
-        // Construct the URL for the DID document
-        const didDocUrl = path
-          ? `https://${domain}${path}/did.json`
-          : `https://${domain}/.well-known/did.json`;
+        const { decodeDidWebHostAndPath } =
+          await import('../utils/atproto-keys');
+        const { didDocUrl } = decodeDidWebHostAndPath(did);
 
         smartConsole.log(
           '[DID_RESOLVER] Resolving Web DID from: %s',
@@ -1158,7 +1150,17 @@ export class DIDResolver {
         return null;
       }
 
-      // Cache the handle mapping
+      // ATProto Identity Spec: Bidirectionally verify handle -> DID forward match
+      // so an arbitrary DID document cannot spoof an unverified alsoKnownAs handle.
+      const forwardDid = await this.resolveHandle(handle);
+      if (forwardDid !== did) {
+        smartConsole.warn(
+          `[DID_RESOLVER] Bidirectional handle verification failed for ${did}: alsoKnownAs claimed ${handle}, resolved to ${forwardDid || 'null'}`
+        );
+        return null;
+      }
+
+      // Cache the verified handle mapping
       this.handleCache.set(did, handle);
 
       // Batch logging: only log every 5000 resolutions

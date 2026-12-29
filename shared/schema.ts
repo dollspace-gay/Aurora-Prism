@@ -35,6 +35,8 @@ export const users = pgTable(
     description: text('description'),
     profileRecord: jsonb('profile_record'),
     pinnedPost: jsonb('pinned_post'), // {uri: string, cid: string} for pinned post
+    active: boolean('active').default(true).notNull(),
+    status: varchar('status', { length: 32 }), // takendown, suspended, deactivated, deleted, throttled, desynchronized
     searchVector: tsvector('search_vector'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     indexedAt: timestamp('indexed_at').defaultNow().notNull(),
@@ -921,8 +923,13 @@ export const threadGates = pgTable(
     ownerDid: varchar('owner_did', { length: 255 }).notNull(),
     allowMentions: boolean('allow_mentions').default(true).notNull(),
     allowFollowing: boolean('allow_following').default(true).notNull(),
+    allowFollowers: boolean('allow_followers').default(false).notNull(),
     allowListMembers: boolean('allow_list_members').default(false).notNull(),
     allowListUris: jsonb('allow_list_uris')
+      .$type<string[]>()
+      .default([])
+      .notNull(),
+    hiddenReplies: jsonb('hidden_replies')
       .$type<string[]>()
       .default([])
       .notNull(),
@@ -950,6 +957,25 @@ export const postGates = pgTable(
   },
   (table) => ({
     createdAtIdx: index('idx_post_gates_created_at').on(table.createdAt),
+  })
+);
+
+// Private user drafts table (app.bsky.draft.*)
+export const drafts = pgTable(
+  'drafts',
+  {
+    id: varchar('id', { length: 64 }).notNull(),
+    userDid: varchar('user_did', { length: 255 }).notNull(),
+    draft: jsonb('draft').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    userDraftIdx: uniqueIndex('idx_drafts_user_id').on(table.userDid, table.id),
+    userUpdatedIdx: index('idx_drafts_user_updated').on(
+      table.userDid,
+      table.updatedAt.desc()
+    ),
   })
 );
 
@@ -1355,3 +1381,5 @@ export type ThreadGate = typeof threadGates.$inferSelect;
 export type InsertThreadGate = typeof threadGates.$inferInsert;
 export type PostGate = typeof postGates.$inferSelect;
 export type InsertPostGate = typeof postGates.$inferInsert;
+export type DraftRecord = typeof drafts.$inferSelect;
+export type InsertDraftRecord = typeof drafts.$inferInsert;

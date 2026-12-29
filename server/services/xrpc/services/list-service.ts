@@ -9,7 +9,7 @@ import { storage } from '../../../storage';
 import { requireAuthDid, getAuthenticatedDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
 import { resolveActor } from '../utils/resolvers';
-import { serializePosts } from '../utils/serializers';
+import { serializePosts, transformBlobToCdnUrl } from '../utils/serializers';
 import { getProfiles } from '../utils/profile-builder';
 import {
   getListSchema,
@@ -42,7 +42,6 @@ function getListAvatarUrl(
   }
 
   // Transform CID to CDN URL using the same helper as feed generators
-  const { transformBlobToCdnUrl } = require('../utils/serializers');
   return transformBlobToCdnUrl(avatarCid, creatorDid, 'avatar', req);
 }
 

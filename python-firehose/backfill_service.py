@@ -32,6 +32,18 @@ from label_service import LabelService
 logger = logging.getLogger(__name__)
 
 
+def normalize_firehose_base_uri(relay_url: Optional[str]) -> str:
+    """Normalize RELAY_URL into the /xrpc base_uri expected by FirehoseSubscribeReposClient."""
+    url = (relay_url or "wss://bsky.network").strip().rstrip("/")
+    if url.endswith("/xrpc/com.atproto.sync.subscribeRepos"):
+        url = url[: -len("/xrpc/com.atproto.sync.subscribeRepos")]
+    elif url.endswith("/com.atproto.sync.subscribeRepos"):
+        url = url[: -len("/com.atproto.sync.subscribeRepos")]
+    if not url.endswith("/xrpc"):
+        url = f"{url}/xrpc"
+    return url
+
+
 class BackfillProgress:
     """Track backfill progress and statistics"""
     
@@ -219,7 +231,14 @@ class BackfillService:
             params = models.ComAtprotoSyncSubscribeRepos.Params(cursor=start_cursor)
             logger.info(f"[BACKFILL] Resuming from cursor: {start_cursor}")
         
-        self.client = FirehoseSubscribeReposClient(params)
+        base_uri = normalize_firehose_base_uri(self.relay_url)
+        recv_timeout = float(os.getenv("FIREHOSE_RECV_TIMEOUT", "300"))
+        logger.info(f"[BACKFILL] Connecting to firehose base_uri={base_uri} (recv_timeout={recv_timeout}s)")
+        self.client = FirehoseSubscribeReposClient(
+            params,
+            base_uri=base_uri,
+            recv_timeout=recv_timeout if recv_timeout > 0 else None,
+        )
         
         # Get the current event loop for scheduling tasks
         main_loop = asyncio.get_event_loop()
@@ -311,11 +330,11 @@ class BackfillService:
                 await self.event_processor.process_commit(commit)
                 
             elif isinstance(commit, models.ComAtprotoSyncSubscribeRepos.Identity):
-                # Process identity event
-                event_data = {
-                    'did': commit.did,
-                    'handle': commit.handle,
-                }
+                # Process identity event (do not overwrite handle if absent)
+                raw_handle = getattr(commit, 'handle', None)
+                event_data = {'did': commit.did}
+                if isinstance(raw_handle, str) and raw_handle and not raw_handle.startswith('did:'):
+                    event_data['handle'] = raw_handle
                 await self.event_processor.process_identity(event_data)
                 
             elif isinstance(commit, models.ComAtprotoSyncSubscribeRepos.Account):
@@ -323,8 +342,18 @@ class BackfillService:
                 event_data = {
                     'did': commit.did,
                     'active': commit.active,
+                    'status': getattr(commit, 'status', None),
                 }
                 await self.event_processor.process_account(event_data)
+
+            elif hasattr(models.ComAtprotoSyncSubscribeRepos, 'Sync') and isinstance(
+                commit, models.ComAtprotoSyncSubscribeRepos.Sync
+            ):
+                if hasattr(self.event_processor, 'process_sync'):
+                    await self.event_processor.process_sync({
+                        'did': commit.did,
+                        'rev': getattr(commit, 'rev', None),
+                    })
             
             # Update progress
             self.progress.events_processed += 1

@@ -1,5 +1,7 @@
 import express, { type Request, Response, NextFunction } from 'express';
 import { createServer } from 'http';
+import { fileURLToPath } from 'url';
+import path from 'path';
 import { firehoseClient } from '../../server/services/firehose';
 import { eventProcessor } from '../../server/services/event-processor';
 import { redisQueue } from '../../server/services/redis-queue';
@@ -150,28 +152,63 @@ async function start() {
     await redisQueue.initializePubSub();
     console.log('[DATA_PLANE] Initialized Redis pub/sub');
 
-    // Connect to firehose (worker 0, total 1 worker in data-plane)
-    await firehoseClient.connect(0, 1);
-    console.log('[DATA_PLANE] Connected to firehose');
+    // Connect to firehose when enabled (default true for standalone data-plane)
+    if (process.env.FIREHOSE_ENABLED !== 'false') {
+      await firehoseClient.connect(0, 1);
+      console.log('[DATA_PLANE] Connected to firehose');
+    }
 
-    // Subscribe to Redis events from firehose
-    redisQueue.subscribe((event) => {
-      // Process events from Redis queue
-      if (event.type === 'commit') {
-        eventProcessor.processCommit(event.data).catch((error) => {
-          console.error('[DATA_PLANE] Error processing commit event:', error);
-        });
-      } else if (event.type === 'identity') {
-        eventProcessor.processIdentity(event.data).catch((error) => {
-          console.error('[DATA_PLANE] Error processing identity event:', error);
-        });
-      } else if (event.type === 'account') {
-        eventProcessor.processAccount(event.data).catch((error) => {
-          console.error('[DATA_PLANE] Error processing account event:', error);
-        });
-      }
-    });
-    console.log('[DATA_PLANE] Subscribed to Redis events');
+    // Start background Redis stream consumer loop when enabled
+    let isShuttingDown = false;
+    if (process.env.TYPESCRIPT_WORKERS_ENABLED !== 'false') {
+      const consumerId = 'data-plane-worker-0';
+      (async () => {
+        while (!isShuttingDown) {
+          try {
+            const events = await redisQueue.consume(consumerId, 100);
+            for (const event of events) {
+              try {
+                if (event.type === 'commit') {
+                  await eventProcessor.processCommit(event.data);
+                } else if (event.type === 'identity') {
+                  await eventProcessor.processIdentity(event.data);
+                } else if (event.type === 'account') {
+                  await eventProcessor.processAccount(event.data);
+                } else if (event.type === 'sync') {
+                  await eventProcessor.processSync(event.data);
+                }
+                if (
+                  event.type === 'commit' ||
+                  event.type === 'identity' ||
+                  event.type === 'account'
+                ) {
+                  redisQueue.incrementClusterMetric(
+                    event.type === 'commit'
+                      ? '#commit'
+                      : event.type === 'identity'
+                        ? '#identity'
+                        : '#account'
+                  );
+                }
+                await redisQueue.ack(event.messageId);
+              } catch (error) {
+                console.error(
+                  `[DATA_PLANE] Error processing ${event.type} event:`,
+                  error
+                );
+                await redisQueue.ack(event.messageId);
+              }
+            }
+          } catch (error) {
+            if (!isShuttingDown) {
+              console.error('[DATA_PLANE] Consumer loop error:', error);
+              await new Promise((resolve) => setTimeout(resolve, 500));
+            }
+          }
+        }
+      })();
+      console.log('[DATA_PLANE] Started Redis stream consumer loop');
+    }
 
     // Start HTTP server
     const port = parseInt(process.env.DATA_PLANE_PORT || '5001', 10);
@@ -185,6 +222,7 @@ async function start() {
     // Graceful shutdown
     const shutdown = async () => {
       console.log('[DATA_PLANE] Shutting down gracefully...');
+      isShuttingDown = true;
 
       firehoseClient.disconnect();
       await cacheService.disconnect();
@@ -212,7 +250,11 @@ async function start() {
 }
 
 // Start server if running directly
-if (require.main === module) {
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  path.resolve(fileURLToPath(import.meta.url)) ===
+    path.resolve(process.argv[1]);
+if (isDirectRun) {
   start();
 }
 

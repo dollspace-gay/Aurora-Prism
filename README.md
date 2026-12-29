@@ -135,7 +135,7 @@ The Docker Compose setup includes:
 
 **Optional:**
 - `RELAY_URL`: AT Protocol relay (default: `wss://bsky.network`)
-- `APPVIEW_DID`: Your AppView's DID (default: `did:web:localhost`)
+- `APPVIEW_DID`: Your AppView's DID (e.g. `did:web:appview.yourdomain.com`, or `did:web:127.0.0.1%3A5000` for local loopback HTTP testing)
 - `APPVIEW_HOSTNAME`: Your domain name
 - `PORT`: Server port (default: `5000`)
 - `DATA_RETENTION_DAYS`: Prune old unprotected data (0=keep forever, >0=prune after X days)

@@ -6,6 +6,7 @@
 
 import type { Request, Response } from 'express';
 import { storage } from '../../../storage';
+import { labelService } from '../../label';
 import { handleError } from '../utils/error-handler';
 import { resolveActor } from '../utils/resolvers';
 import { requireAuthDid } from '../utils/auth-helpers';
@@ -17,6 +18,36 @@ import {
   getOnboardingSuggestedStarterPacksSchema,
 } from '../schemas';
 import { getProfiles } from '../utils/profile-builder';
+
+function formatStarterPackFeeds(
+  feeds: unknown[] | undefined
+): Array<{ uri: string }> | undefined {
+  if (!Array.isArray(feeds) || feeds.length === 0) return undefined;
+  return feeds
+    .map((f) =>
+      typeof f === 'string'
+        ? { uri: f }
+        : f && typeof f === 'object' && 'uri' in f
+          ? { uri: String((f as { uri: unknown }).uri) }
+          : null
+    )
+    .filter((x): x is { uri: string } => x !== null);
+}
+
+function toProfileViewBasic(profile: any): Record<string, unknown> {
+  return {
+    $type: 'app.bsky.actor.defs#profileViewBasic',
+    did: profile.did,
+    handle: profile.handle,
+    ...(profile.displayName ? { displayName: profile.displayName } : {}),
+    ...(profile.pronouns ? { pronouns: profile.pronouns } : {}),
+    ...(profile.avatar ? { avatar: profile.avatar } : {}),
+    ...(profile.associated ? { associated: profile.associated } : {}),
+    ...(profile.viewer ? { viewer: profile.viewer } : {}),
+    ...(Array.isArray(profile.labels) ? { labels: profile.labels } : {}),
+    ...(profile.createdAt ? { createdAt: profile.createdAt } : {}),
+  };
+}
 
 /**
  * Get a single starter pack by URI
@@ -59,17 +90,22 @@ export async function getStarterPack(
     }
 
     // Build starter pack view
+    const formattedFeeds = formatStarterPackFeeds(packData.feeds);
     const starterPackView: any = {
+      $type: 'app.bsky.graph.defs#starterPackView',
       uri: packData.uri,
       cid: packData.cid,
       record: {
+        $type: 'app.bsky.graph.starterpack',
         name: packData.name,
-        list: packData.listUri,
-        feeds: packData.feeds,
+        list:
+          packData.listUri ||
+          `at://${packData.creatorDid}/app.bsky.graph.list/default`,
+        ...(formattedFeeds ? { feeds: formattedFeeds } : {}),
         createdAt: packData.createdAt.toISOString(),
         ...(packData.description && { description: packData.description }),
       },
-      creator: creatorProfiles[0], // Full profileViewBasic
+      creator: toProfileViewBasic(creatorProfiles[0]),
       indexedAt: packData.indexedAt.toISOString(),
     };
 
@@ -78,6 +114,7 @@ export async function getStarterPack(
       const list = await storage.getList(packData.listUri);
       if (list) {
         starterPackView.list = {
+          $type: 'app.bsky.graph.defs#listViewBasic',
           uri: list.uri,
           cid: list.cid,
           name: list.name,
@@ -138,17 +175,22 @@ export async function getStarterPacks(
           return null;
         }
 
+        const formattedFeeds = formatStarterPackFeeds(pack.feeds);
         const view: any = {
+          $type: 'app.bsky.graph.defs#starterPackViewBasic',
           uri: pack.uri,
           cid: pack.cid,
           record: {
+            $type: 'app.bsky.graph.starterpack',
             name: pack.name,
-            list: pack.listUri,
-            feeds: pack.feeds,
+            list:
+              pack.listUri ||
+              `at://${pack.creatorDid}/app.bsky.graph.list/default`,
+            ...(formattedFeeds ? { feeds: formattedFeeds } : {}),
             createdAt: pack.createdAt.toISOString(),
             ...(pack.description && { description: pack.description }),
           },
-          creator: creatorProfile, // Full profileViewBasic
+          creator: toProfileViewBasic(creatorProfile),
           indexedAt: pack.indexedAt.toISOString(),
         };
 
@@ -217,15 +259,14 @@ export async function getActorStarterPacks(
     // Get all starter pack URIs for batch label fetching
     const packUris = starterPacks.map((p: any) => p.uri);
 
-    // Batch fetch labels for all starter packs
-    const allLabels = await storage.getLabelsForSubjects(packUris);
-    const labelsMap = new Map<string, typeof allLabels>();
-
-    allLabels.forEach((label) => {
-      const existing = labelsMap.get(label.subject) || [];
-      existing.push(label);
-      labelsMap.set(label.subject, existing);
-    });
+    // Batch fetch active (non-negated) labels for all starter packs
+    const acceptedSources = (
+      req as Request & { acceptedLabelerDids?: Set<string> }
+    ).acceptedLabelerDids;
+    const labelsMap = await labelService.getActiveLabelsForSubjects(
+      packUris,
+      acceptedSources
+    );
 
     // Build starterPackViewBasic objects
     const starterPackViews = await Promise.all(
@@ -241,48 +282,34 @@ export async function getActorStarterPacks(
           indexedAt: Date;
         }[]
       ).map(async (pack) => {
-        const record: {
-          name: string;
-          list?: string;
-          feeds?: unknown[];
-          createdAt: string;
-          description?: string;
-        } = {
+        const formattedFeeds = formatStarterPackFeeds(pack.feeds);
+        const record: Record<string, unknown> = {
+          $type: 'app.bsky.graph.starterpack',
           name: pack.name,
-          list: pack.listUri,
-          feeds: pack.feeds,
+          list: pack.listUri || `at://${did}/app.bsky.graph.list/default`,
+          ...(formattedFeeds ? { feeds: formattedFeeds } : {}),
           createdAt: pack.createdAt.toISOString(),
+          ...(pack.description ? { description: pack.description } : {}),
         };
 
-        if (pack.description) {
-          record.description = pack.description;
-        }
-
-        // Calculate listItemCount if list exists
         let listItemCount: number | undefined = undefined;
         if (pack.listUri) {
           const items = await storage.getListItems(pack.listUri, 10000);
           listItemCount = items.length;
         }
 
-        // Get labels for this pack
-        const packLabels = labelsMap.get(pack.uri);
-        const labels = packLabels?.map((label) => ({
-          src: label.src,
-          uri: label.uri,
-          val: label.val,
-          cts: label.createdAt.toISOString(),
-          ...(label.neg && { neg: true }),
-        }));
+        const packLabels = labelsMap.get(pack.uri) || [];
+        const labels = packLabels.map((l) => labelService.formatLabelView(l));
 
         return {
+          $type: 'app.bsky.graph.defs#starterPackViewBasic',
           uri: pack.uri,
           cid: pack.cid,
           record,
-          creator: creatorView,
+          creator: toProfileViewBasic(creatorView),
           indexedAt: pack.indexedAt.toISOString(),
           ...(listItemCount !== undefined && { listItemCount }),
-          ...(labels && labels.length > 0 && { labels }),
+          ...(labels.length > 0 && { labels }),
         };
       })
     );
@@ -360,15 +387,14 @@ export async function getStarterPacksWithMembership(
     // Get all starter pack URIs for batch label fetching
     const packUris = starterPacks.map((p: any) => p.uri);
 
-    // Batch fetch labels for all starter packs
-    const allLabels = await storage.getLabelsForSubjects(packUris);
-    const labelsMap = new Map<string, typeof allLabels>();
-
-    allLabels.forEach((label) => {
-      const existing = labelsMap.get(label.subject) || [];
-      existing.push(label);
-      labelsMap.set(label.subject, existing);
-    });
+    // Batch fetch active labels for all starter packs
+    const acceptedSources = (
+      req as Request & { acceptedLabelerDids?: Set<string> }
+    ).acceptedLabelerDids;
+    const labelsMap = await labelService.getActiveLabelsForSubjects(
+      packUris,
+      acceptedSources
+    );
 
     // Build starterPacksWithMembership response
     const starterPacksWithMembershipData = await Promise.all(
@@ -384,54 +410,38 @@ export async function getStarterPacksWithMembership(
           indexedAt: Date;
         }[]
       ).map(async (pack) => {
-        const record: {
-          name: string;
-          list?: string;
-          feeds?: unknown[];
-          createdAt: string;
-          description?: string;
-        } = {
+        const formattedFeeds = formatStarterPackFeeds(pack.feeds);
+        const record: Record<string, unknown> = {
+          $type: 'app.bsky.graph.starterpack',
           name: pack.name,
-          list: pack.listUri,
-          feeds: pack.feeds,
+          list:
+            pack.listUri || `at://${sessionDid}/app.bsky.graph.list/default`,
+          ...(formattedFeeds ? { feeds: formattedFeeds } : {}),
           createdAt: pack.createdAt.toISOString(),
+          ...(pack.description ? { description: pack.description } : {}),
         };
 
-        if (pack.description) {
-          record.description = pack.description;
-        }
-
-        // Calculate listItemCount if list exists
         let listItemCount: number | undefined = undefined;
         let memberItem = null;
 
         if (pack.listUri) {
           const listItems = await storage.getListItems(pack.listUri, 10000);
           listItemCount = listItems.length;
-
-          // Check if actor is a member of this pack's list
           memberItem = listItems.find((item) => item.subjectDid === actorDid);
         }
 
-        // Get labels for this pack
-        const packLabels = labelsMap.get(pack.uri);
-        const labels = packLabels?.map((label) => ({
-          src: label.src,
-          uri: label.uri,
-          val: label.val,
-          cts: label.createdAt.toISOString(),
-          ...(label.neg && { neg: true }),
-        }));
+        const packLabels = labelsMap.get(pack.uri) || [];
+        const labels = packLabels.map((l) => labelService.formatLabelView(l));
 
-        // Build full starterPackViewBasic
         const starterPackView = {
+          $type: 'app.bsky.graph.defs#starterPackViewBasic',
           uri: pack.uri,
           cid: pack.cid,
           record,
-          creator: creatorView,
+          creator: toProfileViewBasic(creatorView),
           indexedAt: pack.indexedAt.toISOString(),
           ...(listItemCount !== undefined && { listItemCount }),
-          ...(labels && labels.length > 0 && { labels }),
+          ...(labels.length > 0 && { labels }),
         };
 
         // Build response object
@@ -515,17 +525,22 @@ export async function getOnboardingSuggestedStarterPacks(
           return null;
         }
 
+        const formattedFeeds = formatStarterPackFeeds(pack.feeds);
         const view: any = {
+          $type: 'app.bsky.graph.defs#starterPackViewBasic',
           uri: pack.uri,
           cid: pack.cid,
           record: {
+            $type: 'app.bsky.graph.starterpack',
             name: pack.name,
-            list: pack.listUri,
-            feeds: pack.feeds,
+            list:
+              pack.listUri ||
+              `at://${pack.creatorDid}/app.bsky.graph.list/default`,
+            ...(formattedFeeds ? { feeds: formattedFeeds } : {}),
             createdAt: pack.createdAt.toISOString(),
             ...(pack.description && { description: pack.description }),
           },
-          creator: creatorProfile, // Full profileViewBasic
+          creator: toProfileViewBasic(creatorProfile),
           indexedAt: pack.indexedAt.toISOString(),
         };
 

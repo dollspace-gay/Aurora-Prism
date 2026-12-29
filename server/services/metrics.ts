@@ -432,6 +432,16 @@ export class MetricsService {
     this.totalEvents = 0;
     this.errorCount = 0;
   }
+
+  getFirehoseMetrics() {
+    return {
+      status: this.firehoseStatus,
+      totalEvents: this.totalEvents,
+      eventCounts: { ...this.eventCounts },
+      errorCount: this.errorCount,
+      lastUpdate: this.lastUpdate,
+    };
+  }
 }
 
 export const metricsService = new MetricsService();

@@ -30,19 +30,30 @@ export class LabelPropagator {
       .from(labels)
       .where(inArray(labels.subject, subjects));
 
+    // Chronologically resolve negations per (src, subject, val)
+    const activeByKey = new Map<string, (typeof labelsData)[number]>();
+    const sorted = [...labelsData].sort(
+      (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
+    );
+    for (const row of sorted) {
+      const key = `${row.src}:${row.subject}:${row.val}`;
+      if (row.neg) {
+        activeByKey.delete(key);
+      } else {
+        activeByKey.set(key, row);
+      }
+    }
+
     const result = new Map<string, Label[]>();
 
-    for (const label of labelsData) {
+    for (const label of activeByKey.values()) {
       const existing = result.get(label.subject) || [];
       existing.push({
         $type: 'com.atproto.label.defs#label',
         src: label.src,
         uri: label.subject,
-        cid: undefined, // CID not stored in current schema
         val: label.val,
-        neg: label.neg || undefined,
         cts: label.createdAt.toISOString(),
-        exp: undefined, // Expiration not in current schema
       });
       result.set(label.subject, existing);
     }

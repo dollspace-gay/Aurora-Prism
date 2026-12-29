@@ -13,9 +13,11 @@ export {
 // Search Service
 export {
   searchPosts,
+  searchPostsV2,
   searchActors,
   searchActorsTypeahead,
   searchStarterPacks,
+  searchStarterPacksV2,
 } from './search-service';
 
 // Utility Service
@@ -32,6 +34,7 @@ export { getPreferences, putPreferences } from './preferences-service';
 // Notification Service
 export {
   listNotifications,
+  getGroupedNotifications,
   getUnreadCount,
   updateSeen,
   getNotificationPreferences,
@@ -88,6 +91,7 @@ export {
   getAuthorFeed,
   getPostThread,
   getFeed,
+  getFeedSkeleton,
   getPostThreadV2,
   getPostThreadOtherV2,
 } from './timeline-service';
@@ -115,7 +119,7 @@ export {
   createReport,
 } from './moderation-service';
 
-// Unspecced Service
+// Unspecced & Age Assurance Service
 export {
   getTaggedSuggestions,
   getTrendingTopics,
@@ -123,13 +127,47 @@ export {
   getUnspeccedConfig,
   getAgeAssuranceState,
   initAgeAssurance,
+  getAgeAssuranceConfig,
+  getAgeAssuranceStateV2,
+  beginAgeAssurance,
+  getAtmosphereApps,
+  getAtmosphereExploreTab,
+  getAtmosphereExploreArticleRecommendations,
+  getAtmosphereTimelineV2,
+  getSuggestedOnboardingUsers,
+  getSuggestedStarterPacks,
+  getSuggestedUsersForDiscover,
+  getSuggestedUsersForExplore,
+  getSuggestedUsersForSeeMore,
 } from './unspecced-service';
 
 // Post Interaction Service
 export {
   getPosts,
+  getPostVersions,
   getLikes,
   getRepostedBy,
   getQuotes,
   getActorLikes,
 } from './post-interaction-service';
+
+// ATProto Resolution, Drafts, Embeds & Contacts Service
+export {
+  resolveHandle,
+  resolveDid,
+  resolveIdentity,
+  resolveLexicon,
+  getEmbedExternalView,
+  getDrafts,
+  createDraft,
+  updateDraft,
+  deleteDraft,
+  getContactSyncStatus,
+  getContactMatches,
+  importContacts,
+  dismissContactMatch,
+  removeContactData,
+  sendContactNotification,
+  startPhoneVerification,
+  verifyPhone,
+} from './atproto-resolution-service';

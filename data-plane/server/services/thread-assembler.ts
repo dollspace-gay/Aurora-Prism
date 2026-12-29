@@ -53,8 +53,11 @@ interface Facets {
 interface ThreadGateData {
   allowMentions?: boolean;
   allowFollowing?: boolean;
+  allowFollowers?: boolean;
   allowListMembers?: boolean;
+  allowListUris?: string[];
   allowedListUris?: string[];
+  hiddenReplies?: string[];
 }
 
 interface ThreadGateContext {
@@ -154,10 +157,12 @@ export class ThreadAssembler {
       where: eq(threadGates.postUri, rootUri),
     });
 
-    // Cache the result (including null/undefined to prevent repeated queries)
-    await cacheService.setThreadGate(rootUri, gate || null);
+    // Cache the result (only when found, or cast null safely for negative cache)
+    if (gate) {
+      await cacheService.setThreadGate(rootUri, gate);
+    }
 
-    return gate;
+    return gate || null;
   }
 
   /**
@@ -250,8 +255,27 @@ export class ThreadAssembler {
   /**
    * Extract mentioned DIDs from post facets
    */
-  private getMentionedDids(facets: Facets | null | undefined): string[] {
-    if (!facets?.features) {
+  private getMentionedDids(
+    facets: Facets | Array<Record<string, unknown>> | null | undefined
+  ): string[] {
+    if (!facets) {
+      return [];
+    }
+    if (Array.isArray(facets)) {
+      const dids: string[] = [];
+      for (const facet of facets) {
+        const features = (facet as { features?: FacetFeature[] }).features;
+        if (Array.isArray(features)) {
+          for (const f of features) {
+            if (f.$type === 'app.bsky.richtext.facet#mention' && f.did) {
+              dids.push(f.did);
+            }
+          }
+        }
+      }
+      return dids;
+    }
+    if (!facets.features) {
       return [];
     }
 
@@ -325,8 +349,7 @@ export class ThreadAssembler {
 
     // 1. Load viewer relationships if viewerDid provided
     let viewerRelationships:
-      | { blockedDids: Set<string>; mutedDids: Set<string> }
-      | undefined;
+      { blockedDids: Set<string>; mutedDids: Set<string> } | undefined;
     if (viewerDid) {
       viewerRelationships = await this.loadViewerRelationships(viewerDid);
     }
@@ -443,8 +466,10 @@ export class ThreadAssembler {
         text: p.posts.text,
         parentUri: p.posts.parentUri || undefined,
         rootUri: p.posts.rootUri || undefined,
-        embed: p.posts.embed,
-        facets: p.posts.facets,
+        embed: (p.posts.embed as Record<string, unknown> | null) || undefined,
+        facets:
+          (p.posts.facets as Array<Record<string, unknown>> | null) ||
+          undefined,
         likeCount: p.post_aggregations?.likeCount || 0,
         repostCount: p.post_aggregations?.repostCount || 0,
         replyCount: p.post_aggregations?.replyCount || 0,
@@ -545,8 +570,10 @@ export class ThreadAssembler {
           text: r.posts.text,
           parentUri: r.posts.parentUri || undefined,
           rootUri: r.posts.rootUri || undefined,
-          embed: r.posts.embed,
-          facets: r.posts.facets,
+          embed: (r.posts.embed as Record<string, unknown> | null) || undefined,
+          facets:
+            (r.posts.facets as Array<Record<string, unknown>> | null) ||
+            undefined,
           likeCount: r.post_aggregations?.likeCount || 0,
           repostCount: r.post_aggregations?.repostCount || 0,
           replyCount: r.post_aggregations?.replyCount || 0,

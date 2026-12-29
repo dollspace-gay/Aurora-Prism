@@ -545,7 +545,7 @@ export class AuthService {
     }
 
     // 2. Fallback to Bearer token for API clients
-    const authHeader = req.headers.authorization;
+    const authHeader = req.headers?.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       return authHeader.substring(7);
     }

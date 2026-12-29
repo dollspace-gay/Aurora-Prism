@@ -2,7 +2,7 @@
 
 # Stage 1: Builder
 # This stage installs all dependencies (including dev) and builds the application.
-FROM node:20-slim AS builder
+FROM node:22-slim AS builder
 
 WORKDIR /app
 
@@ -18,7 +18,7 @@ RUN npm run build
 
 # Stage 2: Production
 # This stage creates the final, lean image with only what's needed for production.
-FROM node:20-slim
+FROM node:22-slim
 
 WORKDIR /app
 
@@ -28,7 +28,7 @@ RUN npm ci --omit=dev
 
 # Install drizzle-kit, typescript and dotenv for runtime migrations.
 # These are dev dependencies but are needed by the entrypoint script.
-RUN npm install drizzle-kit@0.31.4 typescript dotenv
+RUN npm install drizzle-kit@0.31.11 typescript dotenv
 
 # Install PM2 globally for cluster mode
 RUN npm install -g pm2

@@ -55,6 +55,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def normalize_firehose_base_uri(relay_url: Optional[str]) -> str:
+    """Normalize RELAY_URL into the /xrpc base_uri expected by FirehoseSubscribeReposClient."""
+    url = (relay_url or "wss://bsky.network").strip().rstrip("/")
+    if url.endswith("/xrpc/com.atproto.sync.subscribeRepos"):
+        url = url[: -len("/xrpc/com.atproto.sync.subscribeRepos")]
+    elif url.endswith("/com.atproto.sync.subscribeRepos"):
+        url = url[: -len("/com.atproto.sync.subscribeRepos")]
+    if not url.endswith("/xrpc"):
+        url = f"{url}/xrpc"
+    return url
+
+
 class SafeJSONEncoder(json.JSONEncoder):
     """JSON encoder that handles bytes, CIDs, and other non-serializable objects."""
     def default(self, obj):
@@ -1832,34 +1844,70 @@ class EventProcessor:
             logger.error(f"[PROCESS_RECORD] Error processing record {uri}: {error}")
     
     async def process_identity(self, event_data: Dict[str, Any]):
-        """Process identity event (handle update)"""
+        """Process identity event (handle update without clobbering existing valid handle)"""
         did = event_data.get('did')
-        handle = event_data.get('handle')
+        raw_handle = event_data.get('handle')
+        handle = (
+            raw_handle.strip()
+            if isinstance(raw_handle, str)
+            and raw_handle.strip()
+            and not raw_handle.strip().startswith('did:')
+            and raw_handle.strip() != 'handle.invalid'
+            else None
+        )
         
-        if not did or not handle:
+        if not did:
             return
         
         async with self.db.acquire() as conn:
             try:
-                await conn.execute(
-                    """
-                    INSERT INTO users (did, handle, created_at)
-                    VALUES ($1, $2, NOW())
-                    ON CONFLICT (did) DO UPDATE SET handle = EXCLUDED.handle
-                    """,
-                    did, handle
-                )
-                logger.info(f"[IDENTITY] Updated handle for {did} to {handle}")
+                if handle:
+                    await conn.execute(
+                        """
+                        INSERT INTO users (did, handle, created_at)
+                        VALUES ($1, $2, NOW())
+                        ON CONFLICT (did) DO UPDATE SET handle = EXCLUDED.handle
+                        """,
+                        did, handle
+                    )
+                    logger.info(f"[IDENTITY] Updated handle for {did} to {handle}")
+                else:
+                    await self.ensure_user(conn, did)
             except Exception as e:
                 logger.error(f"Error updating identity {did}: {e}")
     
     async def process_account(self, event_data: Dict[str, Any]):
         """Process account event (account status change)"""
         did = event_data.get('did')
-        active = event_data.get('active', True)
-        
-        logger.info(f"[ACCOUNT] Account status change: {did} - active: {active}")
-        # Could update user status in database if needed
+        if not did:
+            return
+        active = bool(event_data.get('active', True))
+        raw_status = event_data.get('status')
+        status = None if active else (raw_status if isinstance(raw_status, str) and raw_status else 'deactivated')
+
+        async with self.db.acquire() as conn:
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO users (did, handle, active, status, created_at)
+                    VALUES ($1, 'handle.invalid', $2, $3, NOW())
+                    ON CONFLICT (did) DO UPDATE SET
+                        active = EXCLUDED.active,
+                        status = EXCLUDED.status
+                    """,
+                    did, active, status
+                )
+                logger.info(f"[ACCOUNT] Account status change: {did} - active: {active}, status: {status}")
+            except Exception as e:
+                logger.error(f"Error updating account status for {did}: {e}")
+
+    async def process_sync(self, event_data: Dict[str, Any]):
+        """Process Sync v1.1 #sync event"""
+        did = event_data.get('did')
+        if not did:
+            return
+        async with self.db.acquire() as conn:
+            await self.ensure_user(conn, did)
     
     async def process_delete(
         self,
@@ -1901,7 +1949,7 @@ class EventProcessor:
                         like['post_uri']
                     )
                     await conn.execute(
-                        'DELETE FROM post_viewer_states WHERE post_uri = $1 AND viewer_did = $2',
+                        'UPDATE post_viewer_states SET like_uri = NULL, updated_at = NOW() WHERE post_uri = $1 AND viewer_did = $2',
                         like['post_uri'], like['user_did']
                     )
             
@@ -1918,11 +1966,11 @@ class EventProcessor:
                         repost['post_uri']
                     )
                     await conn.execute(
-                        'DELETE FROM post_viewer_states WHERE post_uri = $1 AND viewer_did = $2',
+                        'UPDATE post_viewer_states SET repost_uri = NULL, updated_at = NOW() WHERE post_uri = $1 AND viewer_did = $2',
                         repost['post_uri'], repost['user_did']
                     )
             
-            elif collection == "app.bsky.bookmark":
+            elif collection in ("app.bsky.bookmark", "community.lexicon.bookmarks.bookmark"):
                 bookmark = await conn.fetchrow(
                     'SELECT user_did, post_uri FROM bookmarks WHERE uri = $1',
                     uri
@@ -1934,7 +1982,7 @@ class EventProcessor:
                         bookmark['post_uri']
                     )
                     await conn.execute(
-                        'DELETE FROM post_viewer_states WHERE post_uri = $1 AND viewer_did = $2',
+                        'UPDATE post_viewer_states SET bookmarked = false, updated_at = NOW() WHERE post_uri = $1 AND viewer_did = $2',
                         bookmark['post_uri'], bookmark['user_did']
                     )
             
@@ -1978,12 +2026,14 @@ class EventProcessor:
                 await conn.execute("DELETE FROM verifications WHERE uri = $1", uri)
             
             elif collection == "app.bsky.feed.postgate":
-                await conn.execute('DELETE FROM post_gates WHERE uri = $1', uri)
+                target_post_uri = uri.replace('/app.bsky.feed.postgate/', '/app.bsky.feed.post/')
+                await conn.execute('DELETE FROM post_gates WHERE post_uri = $1', target_post_uri)
+                await conn.execute('UPDATE posts SET has_post_gate = false WHERE uri = $1', target_post_uri)
             
             elif collection == "app.bsky.feed.threadgate":
-                # Thread gates are stored as metadata on posts, not in a separate table
-                # The hasThreadGate flag on posts will be updated when the post is re-indexed
-                logger.debug(f"Thread gate deletion requested for {uri} - handled via post metadata")
+                target_post_uri = uri.replace('/app.bsky.feed.threadgate/', '/app.bsky.feed.post/')
+                await conn.execute('DELETE FROM thread_gates WHERE post_uri = $1', target_post_uri)
+                await conn.execute('UPDATE posts SET has_thread_gate = false WHERE uri = $1', target_post_uri)
             
             elif collection == "app.bsky.graph.listblock":
                 await conn.execute('DELETE FROM list_blocks WHERE uri = $1', uri)
@@ -2236,6 +2286,8 @@ class UnifiedWorker:
         
         self.event_count = 0
         self.start_time = time.time()
+        self.current_cursor: Optional[int] = None
+        self.last_cursor_save = 0.0
         
     async def initialize(self):
         """Initialize database connection pool and services"""
@@ -2268,13 +2320,55 @@ class UnifiedWorker:
         self.event_processor.pds_data_fetcher = pds_data_fetcher
         self.event_processor.label_service = label_service
         pds_data_fetcher.event_processor = self.event_processor
+
+        # Load saved cursor from firehose_cursor if present
+        try:
+            async with self.db_pool.acquire() as conn:
+                saved = await conn.fetchval(
+                    "SELECT cursor FROM firehose_cursor WHERE service = $1",
+                    "unified_worker",
+                )
+                if saved:
+                    self.current_cursor = int(saved)
+                    logger.info(f"Loaded saved unified_worker cursor: {self.current_cursor}")
+        except Exception as e:
+            logger.warning(f"Could not load unified_worker cursor: {e}")
         
         logger.info("Unified worker initialized with full feature parity")
+
+    async def save_cursor(self, seq: Optional[int]):
+        """Persist cursor periodically to firehose_cursor table"""
+        if not seq or not self.db_pool:
+            return
+        self.current_cursor = seq
+        now = time.time()
+        if now - self.last_cursor_save < 5.0:
+            return
+        self.last_cursor_save = now
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO firehose_cursor (service, cursor, last_event_time, updated_at)
+                    VALUES ($1, $2, NOW(), NOW())
+                    ON CONFLICT (service) DO UPDATE SET
+                        cursor = EXCLUDED.cursor,
+                        last_event_time = NOW(),
+                        updated_at = NOW()
+                    """,
+                    "unified_worker",
+                    str(seq),
+                )
+        except Exception as e:
+            logger.debug(f"Could not persist unified_worker cursor: {e}")
     
     def on_message_handler(self, message: firehose_models.MessageFrame) -> None:
         """Handle incoming firehose message (sync callback)"""
         try:
             commit = parse_subscribe_repos_message(message)
+            seq = getattr(commit, 'seq', None)
+            if seq and self.loop:
+                asyncio.run_coroutine_threadsafe(self.save_cursor(seq), self.loop)
             
             # Handle Commit messages (posts, likes, follows, etc.)
             if isinstance(commit, models.ComAtprotoSyncSubscribeRepos.Commit):
@@ -2287,10 +2381,10 @@ class UnifiedWorker:
             
             # Handle Identity messages
             elif isinstance(commit, models.ComAtprotoSyncSubscribeRepos.Identity):
-                event_data = {
-                    'did': commit.did,
-                    'handle': commit.handle,
-                }
+                raw_handle = getattr(commit, 'handle', None)
+                event_data = {'did': commit.did}
+                if isinstance(raw_handle, str) and raw_handle and not raw_handle.startswith('did:'):
+                    event_data['handle'] = raw_handle
                 if self.loop:
                     asyncio.run_coroutine_threadsafe(
                         self.event_processor.process_identity(event_data),
@@ -2302,10 +2396,24 @@ class UnifiedWorker:
                 event_data = {
                     'did': commit.did,
                     'active': commit.active,
+                    'status': getattr(commit, 'status', None),
                 }
                 if self.loop:
                     asyncio.run_coroutine_threadsafe(
                         self.event_processor.process_account(event_data),
+                        self.loop
+                    )
+
+            # Handle Sync v1.1 #sync messages
+            elif hasattr(models.ComAtprotoSyncSubscribeRepos, 'Sync') and isinstance(
+                commit, models.ComAtprotoSyncSubscribeRepos.Sync
+            ):
+                if self.loop:
+                    asyncio.run_coroutine_threadsafe(
+                        self.event_processor.process_sync({
+                            'did': commit.did,
+                            'rev': getattr(commit, 'rev', None),
+                        }),
                         self.loop
                     )
             
@@ -2316,8 +2424,19 @@ class UnifiedWorker:
         """Main run loop"""
         self.running = True
         
-        logger.info(f"Connecting to firehose at {self.relay_url}...")
-        self.client = FirehoseSubscribeReposClient()
+        params = None
+        if self.current_cursor:
+            params = models.ComAtprotoSyncSubscribeRepos.Params(cursor=self.current_cursor)
+            logger.info(f"Resuming unified worker from cursor {self.current_cursor}")
+
+        base_uri = normalize_firehose_base_uri(self.relay_url)
+        recv_timeout = float(os.getenv("FIREHOSE_RECV_TIMEOUT", "300"))
+        logger.info(f"Connecting to firehose at {base_uri} (recv_timeout={recv_timeout}s)...")
+        self.client = FirehoseSubscribeReposClient(
+            params,
+            base_uri=base_uri,
+            recv_timeout=recv_timeout if recv_timeout > 0 else None,
+        )
         
         logger.info("Starting to listen for events...")
         
@@ -2414,6 +2533,22 @@ async def main():
     else:
         logger.info("[BACKFILL] Disabled (BACKFILL_DAYS=0 or not set)")
     
+    # Check if live firehose ingestion is enabled (default true; false when running solely as backfill service alongside python-firehose)
+    live_firehose_enabled = os.getenv("LIVE_FIREHOSE_ENABLED", "true").lower() not in ("false", "0", "no")
+
+    if not live_firehose_enabled:
+        logger.info("[UNIFIED] LIVE_FIREHOSE_ENABLED=false; running in backfill-only mode without duplicate live firehose connection")
+        stop_event = asyncio.Event()
+
+        def backfill_only_signal_handler(signum, frame):
+            logger.info(f"Received signal {signum}, shutting down backfill-only worker...")
+            stop_event.set()
+
+        signal.signal(signal.SIGINT, backfill_only_signal_handler)
+        signal.signal(signal.SIGTERM, backfill_only_signal_handler)
+        await stop_event.wait()
+        return
+
     # Create worker
     worker = UnifiedWorker(
         relay_url=relay_url,

@@ -25,7 +25,7 @@ export class LabelService extends EventEmitter {
     neg?: boolean;
     createdAt?: Date;
   }): Promise<Label> {
-    const uri = `at://${params.src}/app.bsky.labeler.label/${Date.now()}`;
+    const uri = `at://${params.src}/app.bsky.labeler.label/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const label: InsertLabel = {
       uri,
@@ -104,13 +104,21 @@ export class LabelService extends EventEmitter {
     return await this.storage.queryLabels(params);
   }
 
-  async getActiveLabelsForSubject(subject: string): Promise<Label[]> {
+  async getActiveLabelsForSubject(
+    subject: string,
+    acceptedSources?: Set<string>
+  ): Promise<Label[]> {
     const labels = await this.storage.getLabelsForSubject(subject);
-    return this.filterNegatedLabels(labels);
+    const active = this.filterNegatedLabels(labels);
+    if (acceptedSources && acceptedSources.size > 0) {
+      return active.filter((l) => acceptedSources.has(l.src));
+    }
+    return active;
   }
 
   async getActiveLabelsForSubjects(
-    subjects: string[]
+    subjects: string[],
+    acceptedSources?: Set<string>
   ): Promise<Map<string, Label[]>> {
     const allLabels = await this.storage.getLabelsForSubjects(subjects);
     const labelMap = new Map<string, Label[]>();
@@ -123,7 +131,13 @@ export class LabelService extends EventEmitter {
 
     const result = new Map<string, Label[]>();
     for (const [subject, labels] of Array.from(labelMap.entries())) {
-      result.set(subject, this.filterNegatedLabels(labels));
+      const active = this.filterNegatedLabels(labels);
+      result.set(
+        subject,
+        acceptedSources && acceptedSources.size > 0
+          ? active.filter((l) => acceptedSources.has(l.src))
+          : active
+      );
     }
 
     return result;
@@ -169,10 +183,10 @@ export class LabelService extends EventEmitter {
   private filterNegatedLabels(labels: Label[]): Label[] {
     const labelMap = new Map<string, Label>();
 
-    for (const label of labels.sort(
+    for (const label of [...labels].sort(
       (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
     )) {
-      const key = `${label.subject}:${label.val}`;
+      const key = `${label.src}:${label.subject}:${label.val}`;
 
       if (label.neg) {
         labelMap.delete(key);
@@ -182,6 +196,24 @@ export class LabelService extends EventEmitter {
     }
 
     return Array.from(labelMap.values());
+  }
+
+  formatLabelView(label: Label): {
+    ver: number;
+    src: string;
+    uri: string;
+    val: string;
+    neg?: boolean;
+    cts: string;
+  } {
+    return {
+      ver: 1,
+      src: label.src,
+      uri: label.subject,
+      val: label.val,
+      ...(label.neg ? { neg: true } : {}),
+      cts: label.createdAt.toISOString(),
+    };
   }
 }
 

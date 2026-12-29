@@ -26,14 +26,24 @@ export async function getUserSessionForDid(userDid: string): Promise<unknown> {
 /**
  * Extract authenticated user DID from request
  * Returns null if no valid authentication token is present
- * Supports both local session tokens and AT Protocol access tokens
+ * Supports pre-authenticated req.auth, local session tokens, and AT Protocol access tokens
  */
 export async function getAuthenticatedDid(
   req: Request
 ): Promise<string | null> {
   try {
+    const preAuthDid = (req as Request & { auth?: { did?: string } }).auth?.did;
+    if (typeof preAuthDid === 'string' && preAuthDid.length > 0) {
+      return preAuthDid;
+    }
+
     const token = authService.extractToken(req);
     if (!token) {
+      const sessionDid = (req as Request & { session?: { did?: string } })
+        .session?.did;
+      if (typeof sessionDid === 'string' && sessionDid.length > 0) {
+        return sessionDid;
+      }
       console.log('[AUTH] No token found in request to %s', req.path);
       return null;
     }

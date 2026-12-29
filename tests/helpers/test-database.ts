@@ -36,7 +36,7 @@ export function createTestDb(): NodePgDatabase<typeof schema> {
 export function mockDatabase() {
   const testDb = createTestDb();
 
-  vi.mock('../../server/db', () => ({
+  vi.doMock('../../server/db', () => ({
     db: testDb,
     pool: {},
     createDbPool: () => testDb,

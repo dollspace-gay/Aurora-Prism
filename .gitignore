@@ -34,6 +34,8 @@ nul
 # Test coverage output
 coverage/
 .claude/settings.local.json
+__pycache__/
+*.py[cod]
 
 # === Crosslink managed (do not edit between markers) ===
 # .mcp.json — auto-generated MCP server config (never commit)

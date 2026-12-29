@@ -1,13 +1,21 @@
 import { Firehose } from '@skyware/firehose';
 import WebSocket from 'ws';
+import { cborDecodeAll } from '@atproto/lex-cbor';
 import { metricsService } from './metrics';
 import { logCollector } from './log-collector';
 import { redisQueue } from './redis-queue';
 
-// Make WebSocket available globally for @skyware/firehose in Node.js environment
-if (typeof globalThis.WebSocket === 'undefined') {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Node.js globalThis doesn't have WebSocket type
-  (globalThis as any).WebSocket = WebSocket;
+// Force `ws` WebSocket globally for @skyware/firehose so Node 22+ uses `ws`
+// (which provides .ping() / 'pong' / 'unexpected-response') instead of Undici's WebSocket.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Override globalThis.WebSocket with ws implementation
+(globalThis as any).WebSocket = WebSocket;
+
+function normalizeRelayBaseUrl(rawUrl: string): string {
+  return rawUrl
+    .trim()
+    .replace(/\/xrpc\/com\.atproto\.sync\.subscribeRepos\/?$/, '')
+    .replace(/\/xrpc\/?$/, '')
+    .replace(/\/+$/, '');
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Firehose events have dynamic structure from relay
@@ -52,11 +60,10 @@ export class FirehoseClient {
     process.env.MAX_CONCURRENT_OPS || '80'
   );
 
-  constructor(
-    url: string = process.env.RELAY_URL ||
-      'wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos'
-  ) {
-    this.url = url;
+  private manualDisconnect = false;
+
+  constructor(url: string = process.env.RELAY_URL || 'wss://bsky.network') {
+    this.url = normalizeRelayBaseUrl(url);
   }
 
   // Simple hash function for consistent event distribution
@@ -200,6 +207,7 @@ export class FirehoseClient {
   }
 
   async connect(workerId: number = 0, totalWorkers: number = 1) {
+    this.manualDisconnect = false;
     // Store worker info for event distribution
     this.workerId = workerId;
     this.totalWorkers = totalWorkers;
@@ -249,10 +257,17 @@ export class FirehoseClient {
     );
 
     try {
-      // Configure options for Firehose constructor
-
-      const options: { relay: string; cursor?: string } = {
+      // Configure options for Firehose constructor.
+      // CRITICAL: autoReconnect MUST be false because @skyware/firehose@0.5.2's
+      // internal 5-second preventReconnect() idle timer closes the socket without
+      // instantiating a new WebSocket; FirehoseClient manages keepalive & reconnects itself.
+      const options: {
+        relay: string;
+        cursor?: string;
+        autoReconnect?: boolean;
+      } = {
         relay: this.url,
+        autoReconnect: false,
       };
 
       // Resume from saved cursor if available
@@ -260,8 +275,24 @@ export class FirehoseClient {
         options.cursor = this.currentCursor;
       }
 
-      // WebSocket is now available globally, so library will detect it automatically
       this.client = new Firehose(options);
+
+      this.client.on('close', () => {
+        if (!this.isConnected && this.manualDisconnect) {
+          return;
+        }
+        console.warn('[FIREHOSE] Relay connection closed');
+        this.isConnected = false;
+        metricsService.updateFirehoseStatus('disconnected');
+        if (this.pingInterval) {
+          clearInterval(this.pingInterval);
+          this.pingInterval = null;
+        }
+        this.updateRedisStatus();
+        if (!this.manualDisconnect) {
+          this.reconnect();
+        }
+      });
 
       this.client.on('open', () => {
         console.log('[FIREHOSE] Connected to relay');
@@ -371,12 +402,16 @@ export class FirehoseClient {
 
         // Push to Redis queue for distributed processing
         try {
+          if (identity.seq && this.workerId === 0) {
+            this.saveCursor(String(identity.seq));
+          }
           await redisQueue.push({
             type: 'identity',
             data: {
               did: identity.did,
-              handle: identity.handle || identity.did,
+              handle: identity.handle || undefined,
             },
+            seq: identity.seq ? String(identity.seq) : undefined,
           });
         } catch (error) {
           console.error('[FIREHOSE] Error pushing to Redis:', error);
@@ -390,10 +425,14 @@ export class FirehoseClient {
 
         metricsService.incrementEvent('#account');
 
+        const accountStatus = (account as unknown as { status?: string })
+          .status;
+
         // Track firehose network bytes for account events
         const eventBytes = JSON.stringify({
           did: account.did,
           active: account.active,
+          status: accountStatus,
         }).length;
         metricsService.trackNetworkBytes(eventBytes, 0); // Incoming data from firehose
 
@@ -402,22 +441,43 @@ export class FirehoseClient {
           type: '#account',
           lexicon: 'com.atproto.account',
           did: account.did,
-          action: account.active ? 'active' : 'inactive',
+          action: account.active
+            ? 'active'
+            : `inactive${accountStatus ? ` (${accountStatus})` : ''}`,
           timestamp: new Date().toISOString().split('T')[1].slice(0, 8),
         });
 
         // Push to Redis queue for distributed processing
         try {
+          if (account.seq && this.workerId === 0) {
+            this.saveCursor(String(account.seq));
+          }
           await redisQueue.push({
             type: 'account',
             data: {
               did: account.did,
               active: account.active,
+              ...(accountStatus ? { status: accountStatus } : {}),
             },
+            seq: account.seq ? String(account.seq) : undefined,
           });
         } catch (error) {
           console.error('[FIREHOSE] Error pushing to Redis:', error);
           metricsService.incrementError();
+        }
+      });
+
+      this.client.on('websocketError', ({ cursor, error }) => {
+        console.error('[FIREHOSE] Underlying WebSocket error:', error);
+        if (cursor && this.workerId === 0) {
+          this.saveCursor(String(cursor));
+        }
+        this.isConnected = false;
+        metricsService.updateFirehoseStatus('error');
+        metricsService.incrementError();
+        this.updateRedisStatus();
+        if (!this.manualDisconnect) {
+          this.reconnect();
         }
       });
 
@@ -515,6 +575,57 @@ export class FirehoseClient {
     // Listen for pong responses from the server
     socket.on('pong', () => {
       this.lastPongTime = Date.now();
+    });
+
+    // Intercept ATProto Sync v1.1 #sync frames so cursor & activity tracking stay up to date
+    socket.on('message', (rawData: Buffer | Uint8Array) => {
+      this.lastPongTime = Date.now();
+      try {
+        const bytes =
+          rawData instanceof Uint8Array
+            ? rawData
+            : new Uint8Array(rawData as ArrayBufferLike);
+        const decoded = Array.from(cborDecodeAll(bytes)) as Array<
+          Record<string, unknown>
+        >;
+        if (
+          decoded.length >= 2 &&
+          decoded[0]?.op === 1 &&
+          decoded[0]?.t === '#sync'
+        ) {
+          this.lastEventTime = Date.now();
+          const body = decoded[1];
+          const did = typeof body.did === 'string' ? body.did : '';
+          const rev = typeof body.rev === 'string' ? body.rev : '';
+          const seq =
+            typeof body.seq === 'number' || typeof body.seq === 'string'
+              ? String(body.seq)
+              : undefined;
+          if (seq && this.workerId === 0) {
+            this.saveCursor(seq);
+          }
+          if (did) {
+            this.broadcastEvent({
+              type: '#sync',
+              lexicon: 'com.atproto.sync',
+              did,
+              action: rev ? `rev ${rev}` : 'sync',
+              timestamp: new Date().toISOString().split('T')[1].slice(0, 8),
+            });
+            redisQueue
+              .push({
+                type: 'sync',
+                data: { did, rev, seq },
+                seq,
+              })
+              .catch((err) => {
+                console.error('[FIREHOSE] Error pushing #sync to Redis:', err);
+              });
+          }
+        }
+      } catch {
+        // Non-CBOR or handled by @skyware/firehose
+      }
     });
 
     // Listen for unexpected close events (NAT timeout, TLS timeout, etc.)
@@ -620,6 +731,7 @@ export class FirehoseClient {
   }
 
   disconnect() {
+    this.manualDisconnect = true;
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;

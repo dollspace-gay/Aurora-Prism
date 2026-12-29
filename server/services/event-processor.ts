@@ -46,6 +46,7 @@ import type {
 } from '@shared/schema';
 import {
   threadGates,
+  postGates,
   posts,
   postAggregations,
   likes,
@@ -55,8 +56,9 @@ import {
 } from '@shared/schema';
 import { CID } from 'multiformats/cid';
 import * as Digest from 'multiformats/hashes/digest';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { withTransaction } from '../transaction-utils';
+import { optimizedHydrator } from './hydration/index';
 
 import { BoundedArrayMap, BoundedMap } from '../bounded-map';
 import { Semaphore } from '../semaphore';
@@ -1170,7 +1172,7 @@ export class EventProcessor {
 
           switch (recordType) {
             case 'app.bsky.feed.post':
-              await this.processPost(uri, cid, repo, record);
+              await this.processPost(uri, cid, repo, record, action);
               break;
             case 'app.bsky.feed.like':
               await this.processLike(repo, op);
@@ -1185,7 +1187,7 @@ export class EventProcessor {
               await this.processProfile(repo, record);
               break;
             case 'app.bsky.actor.status':
-              await this.processActorStatus(repo, record);
+              await this.processActorStatus(repo, record, uri, cid);
               break;
             case 'app.bsky.graph.follow':
               await this.processFollow(repo, op);
@@ -1209,6 +1211,7 @@ export class EventProcessor {
               await this.processLabelerService(uri, cid, repo, record);
               break;
             case 'com.atproto.label.label':
+            case 'com.atproto.label.record':
               await this.processLabel(uri, repo, record);
               break;
             case 'app.bsky.graph.verification':
@@ -1225,6 +1228,16 @@ export class EventProcessor {
               break;
             case 'app.bsky.notification.declaration':
               await this.processNotificationDeclaration(uri, cid, repo, record);
+              break;
+            case 'chat.bsky.actor.declaration':
+            case 'app.bsky.actor.contentVisibilityDeclaration':
+            case 'app.bsky.actor.link':
+            case 'app.bsky.graph.referencelistoptout':
+            case 'com.atproto.lexicon.schema':
+            case 'com.atproto.memberspace.member':
+            case 'com.atproto.space.policy':
+            case 'com.germnetwork.declaration':
+              await this.processGenericRecord(uri, cid, repo, record);
               break;
             default:
               // Handle unknown/custom record types
@@ -1261,9 +1274,33 @@ export class EventProcessor {
   }
 
   async processIdentity(event: any) {
-    const { did, handle } = event;
+    const { did } = event;
+    let handle: string | undefined =
+      typeof event.handle === 'string' && !event.handle.startsWith('did:')
+        ? event.handle.trim()
+        : undefined;
 
     try {
+      if (!handle) {
+        const resolved = await this.didResolver.resolveDIDToHandle(did);
+        if (resolved && !resolved.startsWith('did:')) {
+          handle = resolved;
+        }
+      }
+
+      if (!handle) {
+        const existing = await this.storage.getUser(did);
+        if (
+          existing?.handle &&
+          existing.handle !== 'handle.invalid' &&
+          !existing.handle.startsWith('did:')
+        ) {
+          handle = existing.handle;
+        } else {
+          handle = 'handle.invalid';
+        }
+      }
+
       await this.storage.upsertUserHandle(did, handle);
       smartConsole.log(`[IDENTITY] Upserted handle for ${did} to ${handle}`);
     } catch (error) {
@@ -1275,9 +1312,47 @@ export class EventProcessor {
   }
 
   async processAccount(event: any) {
-    const { did, active } = event;
+    const { did, active, status } = event;
+    if (!did) return;
+
+    const isActive = active !== false;
+    const normalizedStatus = isActive
+      ? null
+      : typeof status === 'string' && status.trim() !== ''
+        ? status.trim()
+        : 'deactivated';
+
+    try {
+      const existing = await this.storage.getUser(did);
+      if (existing) {
+        await this.storage.updateUser(did, {
+          active: isActive,
+          status: normalizedStatus,
+        });
+      } else {
+        await this.storage.createUser({
+          did,
+          handle: 'handle.invalid',
+          active: isActive,
+          status: normalizedStatus,
+        });
+      }
+      smartConsole.log(
+        `[ACCOUNT] Account status updated: ${did} - active: ${isActive}, status: ${normalizedStatus || 'active'}`
+      );
+    } catch (error) {
+      smartConsole.error(
+        `[EVENT_PROCESSOR] Error processing account status for ${did}:`,
+        error
+      );
+    }
+  }
+
+  async processSync(event: any) {
+    const { did, rev, seq } = event || {};
+    if (!did) return;
     smartConsole.log(
-      `[ACCOUNT] Account status change: ${did} - active: ${active}`
+      `[SYNC] Processed Sync v1.1 state frame for ${did} (rev: ${rev || 'unknown'}, seq: ${seq || 'n/a'})`
     );
   }
 
@@ -1285,7 +1360,8 @@ export class EventProcessor {
     uri: string,
     cid: string,
     authorDid: string,
-    record: any
+    record: any,
+    action: string = 'create'
   ) {
     const authorReady = await this.ensureUser(authorDid);
     if (!authorReady) {
@@ -1296,13 +1372,16 @@ export class EventProcessor {
     }
 
     // Check if data collection is forbidden for this user
-    // Skip this check during user-initiated CAR imports (user importing their own data)
     if (
       !this.skipDataCollectionCheck &&
       (await this.isDataCollectionForbidden(authorDid))
     ) {
       return;
     }
+
+    const existingPost =
+      action === 'update' ? await this.storage.getPost(uri) : undefined;
+    const isUpdate = Boolean(existingPost);
 
     // Normalize embed to remove invalid blob references
     const normalizedEmbed = record.embed
@@ -1314,61 +1393,87 @@ export class EventProcessor {
       cid,
       authorDid,
       text: sanitizeRequiredText(record.text),
+      langs: Array.isArray(record.langs) ? record.langs : undefined,
+      tags: Array.isArray(record.tags) ? record.tags : [],
       parentUri: record.reply?.parent.uri,
+      parentCid: record.reply?.parent.cid,
       rootUri: record.reply?.root.uri,
+      rootCid: record.reply?.root.cid,
       embed: normalizedEmbed,
-      facets: record.facets, // Store facets for rich text (links, mentions, hashtags)
+      facets: record.facets,
       createdAt: this.safeDate(record.createdAt),
     };
 
-    // Create post and aggregation atomically in a transaction
+    // Create or update post and ensure aggregation row exists atomically
     await withTransaction(db, async (tx) => {
-      await tx.insert(posts).values(post);
+      if (action === 'update') {
+        await tx
+          .insert(posts)
+          .values(post)
+          .onConflictDoUpdate({
+            target: posts.uri,
+            set: {
+              cid: post.cid,
+              text: post.text,
+              langs: post.langs ?? null,
+              tags: post.tags ?? [],
+              parentUri: post.parentUri ?? null,
+              parentCid: post.parentCid ?? null,
+              rootUri: post.rootUri ?? null,
+              rootCid: post.rootCid ?? null,
+              embed: post.embed ?? null,
+              facets: post.facets ?? null,
+              indexedAt: new Date(),
+            },
+          });
+      } else {
+        await tx.insert(posts).values(post);
+      }
 
-      // Create post aggregation record
-      try {
-        await tx.insert(postAggregations).values({
+      // Create post aggregation record only if not already created by out-of-order likes/reposts/replies
+      await tx
+        .insert(postAggregations)
+        .values({
           postUri: uri,
           likeCount: 0,
           repostCount: 0,
           replyCount: 0,
           bookmarkCount: 0,
           quoteCount: 0,
-        });
-      } catch (error: unknown) {
-        // Ignore duplicate key errors (23505) - aggregation already exists
-        if (!hasErrorCode(error, '23505')) {
-          throw error;
-        }
-      }
+        })
+        .onConflictDoNothing();
     });
 
-    // If this is a reply, increment the parent post's reply count and create thread context
-    if (record.reply?.parent.uri) {
+    // If this is a newly created reply, increment the parent post's reply count and create thread context
+    if (!isUpdate && record.reply?.parent.uri) {
       await this.storage.incrementPostAggregation(
         record.reply.parent.uri,
         'replyCount',
         1
       );
 
-      // Create thread context for the reply
       const rootUri = record.reply.root?.uri || record.reply.parent.uri;
       const rootPost = await this.storage.getPost(rootUri);
       if (rootPost) {
-        // Check if the root author has liked this post (for thread context)
         const rootAuthorLikeUri = await this.storage.getLikeUri(
           rootPost.authorDid,
           uri
         );
 
-        await this.storage.createThreadContext({
-          postUri: uri,
-          rootAuthorLikeUri: rootAuthorLikeUri || undefined,
-        });
+        try {
+          await this.storage.createThreadContext({
+            postUri: uri,
+            rootAuthorLikeUri: rootAuthorLikeUri || undefined,
+          });
+        } catch (err) {
+          if (!hasErrorCode(err, '23505')) {
+            throw err;
+          }
+        }
       }
     }
 
-    // Create feed item for the post
+    // Create or update feed item for the post
     const feedItem: InsertFeedItem = {
       uri: uri,
       postUri: uri,
@@ -1380,8 +1485,8 @@ export class EventProcessor {
     };
     await this.storage.createFeedItem(feedItem);
 
-    // Create notification for reply
-    if (record.reply?.parent.uri) {
+    // Create notification for reply (only on new post)
+    if (!isUpdate && record.reply?.parent.uri) {
       try {
         const parentPost = await this.storage.getPost(record.reply.parent.uri);
         if (parentPost && parentPost.authorDid !== authorDid) {
@@ -1404,84 +1509,89 @@ export class EventProcessor {
       }
     }
 
-    // Check for mentions in text
-    try {
-      const mentions = record.text?.match(/@([a-zA-Z0-9.-]+)/g) || [];
-      const processedMentions = new Set<string>();
+    // Check for mentions in text (only on new post)
+    if (!isUpdate) {
+      try {
+        const mentions = record.text?.match(/@([a-zA-Z0-9.-]+)/g) || [];
+        const processedMentions = new Set<string>();
 
-      for (const mention of mentions) {
-        const handle = mention.substring(1);
+        for (const mention of mentions) {
+          const handle = mention.substring(1);
+          if (processedMentions.has(handle)) {
+            continue;
+          }
 
-        // Skip if we've already processed this handle in this post
-        if (processedMentions.has(handle)) {
-          continue;
+          const mentionedUser = await this.storage.getUserByHandle(handle);
+          if (mentionedUser && mentionedUser.did !== authorDid) {
+            await this.storage.createNotification({
+              uri: `at://${uri.replace('at://', '')}#notification/mention/${mentionedUser.did}`,
+              recipientDid: mentionedUser.did,
+              authorDid,
+              reason: 'mention',
+              reasonSubject: uri,
+              cid: cid,
+              isRead: false,
+              createdAt: this.safeDate(record.createdAt),
+            });
+            processedMentions.add(handle);
+          }
         }
-
-        const mentionedUser = await this.storage.getUserByHandle(handle);
-        if (mentionedUser && mentionedUser.did !== authorDid) {
-          await this.storage.createNotification({
-            uri: `at://${uri.replace('at://', '')}#notification/mention/${mentionedUser.did}`,
-            recipientDid: mentionedUser.did,
-            authorDid,
-            reason: 'mention',
-            reasonSubject: uri,
-            cid: cid,
-            isRead: false,
-            createdAt: this.safeDate(record.createdAt),
-          });
-          processedMentions.add(handle);
-        }
+      } catch (error) {
+        smartConsole.error(
+          `[NOTIFICATION] Error creating mention notifications:`,
+          error
+        );
       }
-    } catch (error) {
-      smartConsole.error(
-        `[NOTIFICATION] Error creating mention notifications:`,
-        error
-      );
     }
 
     // Handle quote posts (embed.record or embed.recordWithMedia)
-    try {
-      let quotedUri: string | null = null;
-      let quotedCid: string | null = null;
+    if (!isUpdate) {
+      try {
+        let quotedUri: string | null = null;
+        let quotedCid: string | null = null;
 
-      if (record.embed?.$type === 'app.bsky.embed.record') {
-        quotedUri = record.embed.record.uri;
-        quotedCid = record.embed.record.cid;
-      } else if (record.embed?.$type === 'app.bsky.embed.recordWithMedia') {
-        quotedUri = record.embed.record.record.uri;
-        quotedCid = record.embed.record.record.cid;
-      }
+        if (record.embed?.$type === 'app.bsky.embed.record') {
+          quotedUri = record.embed.record?.uri;
+          quotedCid = record.embed.record?.cid;
+        } else if (record.embed?.$type === 'app.bsky.embed.recordWithMedia') {
+          quotedUri = record.embed.record?.record?.uri;
+          quotedCid = record.embed.record?.record?.cid;
+        }
 
-      if (quotedUri) {
-        await this.storage.createQuote({
-          uri: `${uri}#quote`,
-          cid,
-          postUri: uri,
-          quotedUri,
-          quotedCid: quotedCid || undefined,
-          createdAt: this.safeDate(record.createdAt),
-        });
-
-        // Increment quoted post's quote count
-        await this.storage.incrementPostAggregation(quotedUri, 'quoteCount', 1);
-
-        // Create notification for quote
-        const quotedPost = await this.storage.getPost(quotedUri);
-        if (quotedPost && quotedPost.authorDid !== authorDid) {
-          await this.storage.createNotification({
-            uri: `at://${uri.replace('at://', '')}#notification/quote`,
-            recipientDid: quotedPost.authorDid,
-            authorDid,
-            reason: 'quote',
-            reasonSubject: uri,
-            cid: cid,
-            isRead: false,
+        if (quotedUri) {
+          await this.storage.createQuote({
+            uri: `${uri}#quote`,
+            cid,
+            postUri: uri,
+            quotedUri,
+            quotedCid: quotedCid || undefined,
             createdAt: this.safeDate(record.createdAt),
           });
+
+          // Increment quoted post's quote count (works even if quotedPost arrives later!)
+          await this.storage.incrementPostAggregation(
+            quotedUri,
+            'quoteCount',
+            1
+          );
+
+          const quotedPost = await this.storage.getPost(quotedUri);
+          if (quotedPost && quotedPost.authorDid !== authorDid) {
+            await this.storage.createNotification({
+              uri: `at://${uri.replace('at://', '')}#notification/quote`,
+              recipientDid: quotedPost.authorDid,
+              authorDid,
+              reason: 'quote',
+              reasonSubject: uri,
+              cid: cid,
+              isRead: false,
+              createdAt: this.safeDate(record.createdAt),
+            });
+          }
         }
+      } catch (error) {
+        smartConsole.error(`[QUOTE] Error processing quote:`, error);
       }
-    } catch (error) {
-      smartConsole.error(`[QUOTE] Error processing quote:`, error);
     }
 
     // Flush any pending operations for this post
@@ -1489,15 +1599,18 @@ export class EventProcessor {
 
     // Invalidate caches for this post and affected threads
     await this.cacheService.invalidatePost(uri);
+    await optimizedHydrator.invalidatePost(uri);
     await this.cacheService.invalidateThread(uri);
     if (record.reply?.parent.uri) {
       await this.cacheService.invalidateThread(record.reply.parent.uri);
+      await optimizedHydrator.invalidatePost(record.reply.parent.uri);
     }
     if (
       record.reply?.root.uri &&
       record.reply.root.uri !== record.reply.parent.uri
     ) {
       await this.cacheService.invalidateThread(record.reply.root.uri);
+      await optimizedHydrator.invalidatePost(record.reply.root.uri);
     }
   }
 
@@ -1531,30 +1644,53 @@ export class EventProcessor {
       createdAt: this.safeDate(record.createdAt),
     };
 
-    // Insert like, increment aggregation, and create viewer state atomically
+    // Insert like, atomically upsert post_aggregations (supports out-of-order arrival),
+    // and upsert post_viewer_states (supports coexisting like + repost + bookmark)
     try {
       await withTransaction(db, async (tx) => {
-        // Insert like
         await tx.insert(likes).values(like);
 
-        // Increment post aggregation like count
         await tx
-          .update(postAggregations)
-          .set({ likeCount: sql`${postAggregations.likeCount} + 1` })
-          .where(eq(postAggregations.postUri, postUri));
+          .insert(postAggregations)
+          .values({
+            postUri,
+            likeCount: 1,
+            repostCount: 0,
+            replyCount: 0,
+            bookmarkCount: 0,
+            quoteCount: 0,
+          })
+          .onConflictDoUpdate({
+            target: postAggregations.postUri,
+            set: {
+              likeCount: sql`${postAggregations.likeCount} + 1`,
+              updatedAt: new Date(),
+            },
+          });
 
-        // Create viewer state for the like
-        await tx.insert(postViewerStates).values({
-          postUri,
-          viewerDid: userDid,
-          likeUri: uri,
-          bookmarked: false,
-          threadMuted: false,
-          replyDisabled: false,
-          embeddingDisabled: false,
-          pinned: false,
-        });
+        await tx
+          .insert(postViewerStates)
+          .values({
+            postUri,
+            viewerDid: userDid,
+            likeUri: uri,
+            bookmarked: false,
+            threadMuted: false,
+            replyDisabled: false,
+            embeddingDisabled: false,
+            pinned: false,
+          })
+          .onConflictDoUpdate({
+            target: [postViewerStates.postUri, postViewerStates.viewerDid],
+            set: {
+              likeUri: uri,
+              updatedAt: new Date(),
+            },
+          });
       });
+
+      await this.cacheService.invalidatePost(postUri);
+      await optimizedHydrator.invalidatePost(postUri, userDid);
 
       // Try to create notification if post exists locally (outside transaction)
       const post = await this.storage.getPost(postUri);
@@ -1616,29 +1752,49 @@ export class EventProcessor {
       createdAt: this.safeDate(record.createdAt),
     };
 
-    // Insert repost, increment aggregation, create viewer state and feed item atomically
+    // Insert repost, atomically upsert post_aggregations, upsert post_viewer_states,
+    // and insert feed item atomically
     try {
       await withTransaction(db, async (tx) => {
-        // Insert repost
         await tx.insert(reposts).values(repost);
 
-        // Increment post aggregation repost count
         await tx
-          .update(postAggregations)
-          .set({ repostCount: sql`${postAggregations.repostCount} + 1` })
-          .where(eq(postAggregations.postUri, postUri));
+          .insert(postAggregations)
+          .values({
+            postUri,
+            likeCount: 0,
+            repostCount: 1,
+            replyCount: 0,
+            bookmarkCount: 0,
+            quoteCount: 0,
+          })
+          .onConflictDoUpdate({
+            target: postAggregations.postUri,
+            set: {
+              repostCount: sql`${postAggregations.repostCount} + 1`,
+              updatedAt: new Date(),
+            },
+          });
 
-        // Create or update viewer state for the repost
-        await tx.insert(postViewerStates).values({
-          postUri,
-          viewerDid: userDid,
-          repostUri: uri,
-          bookmarked: false,
-          threadMuted: false,
-          replyDisabled: false,
-          embeddingDisabled: false,
-          pinned: false,
-        });
+        await tx
+          .insert(postViewerStates)
+          .values({
+            postUri,
+            viewerDid: userDid,
+            repostUri: uri,
+            bookmarked: false,
+            threadMuted: false,
+            replyDisabled: false,
+            embeddingDisabled: false,
+            pinned: false,
+          })
+          .onConflictDoUpdate({
+            target: [postViewerStates.postUri, postViewerStates.viewerDid],
+            set: {
+              repostUri: uri,
+              updatedAt: new Date(),
+            },
+          });
 
         // Create feed item for the repost
         const feedItem: InsertFeedItem = {
@@ -1647,11 +1803,23 @@ export class EventProcessor {
           originatorDid: userDid,
           type: 'repost',
           sortAt: this.safeDate(record.createdAt),
-          cid: cid || uri, // Use CID if available, otherwise use URI
+          cid: cid || uri,
           createdAt: this.safeDate(record.createdAt),
         };
-        await tx.insert(feedItems).values(feedItem);
+        await tx
+          .insert(feedItems)
+          .values(feedItem)
+          .onConflictDoUpdate({
+            target: feedItems.uri,
+            set: {
+              cid: feedItem.cid,
+              sortAt: feedItem.sortAt,
+            },
+          });
       });
+
+      await this.cacheService.invalidatePost(postUri);
+      await optimizedHydrator.invalidatePost(postUri, userDid);
 
       // Try to create notification if post exists locally (outside transaction)
       const post = await this.storage.getPost(postUri);
@@ -1715,21 +1883,22 @@ export class EventProcessor {
 
     // Insert bookmark directly - foreign key constraints removed for federated data
     try {
-      await this.storage.createBookmark(bookmark);
+      const created = await this.storage.createBookmark(bookmark);
+      if (created) {
+        await this.storage.incrementPostAggregation(
+          postUri,
+          'bookmarkCount',
+          1
+        );
+      }
 
-      // Increment post aggregation bookmark count
-      await this.storage.incrementPostAggregation(postUri, 'bookmarkCount', 1);
-
-      // Create or update viewer state for the bookmark
+      // Update ONLY bookmarked flag without overwriting likeUri / repostUri / threadMuted
       await this.storage.createPostViewerState({
         postUri,
         viewerDid: userDid,
         bookmarked: true,
-        threadMuted: false,
-        replyDisabled: false,
-        embeddingDisabled: false,
-        pinned: false,
       });
+      await optimizedHydrator.invalidatePost(postUri, userDid);
     } catch (error: unknown) {
       // Ignore duplicate key errors (23505)
       if (hasErrorCode(error, '23505')) {
@@ -1740,19 +1909,29 @@ export class EventProcessor {
   }
 
   /**
-   * Process actor status record
-   * Actor status records indicate account state (e.g., "takendown", "suspended", "deactivated")
+   * Process actor status record (app.bsky.actor.status)
+   * Stores live/custom status in generic_records so profile hydration can surface statusView.
    */
-  private async processActorStatus(did: string, record: any) {
+  private async processActorStatus(
+    did: string,
+    record: any,
+    uri?: string,
+    cid?: string
+  ) {
     try {
-      // For now, we just log the status change
-      // In the future, we could store this in the users table or a separate actor_status table
-      smartConsole.log(
-        `[ACTOR_STATUS] Status for ${did}: ${JSON.stringify(record)}`
-      );
-
-      // If we wanted to store this, we could update the user record with status info
-      // For now, we'll just acknowledge the record without storing to generic_records
+      await this.ensureUser(did);
+      const recordUri = uri || `at://${did}/app.bsky.actor.status/self`;
+      const recordCid =
+        cid || 'bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku';
+      await this.storage.createGenericRecord({
+        uri: recordUri,
+        cid: recordCid,
+        authorDid: did,
+        recordType: 'app.bsky.actor.status',
+        record: sanitizeObject(record),
+        createdAt: this.safeDate(record.createdAt),
+      });
+      smartConsole.log(`[ACTOR_STATUS] Stored status for ${did}: ${recordUri}`);
     } catch (error) {
       smartConsole.error(
         `[EVENT_PROCESSOR] Error processing actor status for ${did}:`,
@@ -1763,32 +1942,40 @@ export class EventProcessor {
 
   private async processProfile(did: string, record: any) {
     // Resolve DID to get handle from DID document
-    const handle = await this.didResolver.resolveDIDToHandle(did);
-
+    const resolvedHandle = await this.didResolver.resolveDIDToHandle(did);
     const existingUser = await this.storage.getUser(did);
 
-    // When processing profile records (e.g., from CAR imports), we trust the record data
-    // as the source of truth and apply it as-is
+    // Preserve an existing verified handle when network DID resolution misses or times out
+    const preservedHandle =
+      existingUser?.handle &&
+      existingUser.handle !== 'handle.invalid' &&
+      !existingUser.handle.startsWith('did:')
+        ? existingUser.handle
+        : undefined;
+
+    const effectiveHandle =
+      resolvedHandle || preservedHandle || 'handle.invalid';
+
     const profileData = {
-      handle: handle || 'handle.invalid', // Use resolved handle or standard fallback
+      handle: effectiveHandle,
       displayName: sanitizeText(record.displayName),
       description: sanitizeText(record.description),
       avatarUrl: extractBlobCid(record.avatar),
       bannerUrl: extractBlobCid(record.banner),
+      pinnedPost: record.pinnedPost || null,
       profileRecord: record,
     };
 
     if (existingUser) {
       await this.storage.updateUser(did, profileData);
-      if (handle) {
+      if (resolvedHandle) {
         smartConsole.log(
-          `[EVENT_PROCESSOR] Updated user ${did} with handle ${handle}`
+          `[EVENT_PROCESSOR] Updated user ${did} with handle ${resolvedHandle}`
         );
       }
     } else {
       await this.storage.createUser({ did, ...profileData });
-      if (handle) {
-        // Batch logging: only log every 5000 user creations
+      if (resolvedHandle) {
         this.userCreationCount++;
         if (this.userCreationCount % this.USER_BATCH_LOG_SIZE === 0) {
           smartConsole.log(
@@ -2445,10 +2632,10 @@ export class EventProcessor {
     switch (collection) {
       case 'app.bsky.feed.post':
         await this.storage.deletePost(uri);
-        await this.storage.deleteFeedItem(uri); // Delete corresponding feed item
+        await this.storage.deleteFeedItem(uri);
 
-        // Invalidate post and thread caches
         await this.cacheService.invalidatePost(uri);
+        await optimizedHydrator.invalidatePost(uri);
         await this.cacheService.invalidateThread(uri);
         break;
       case 'app.bsky.feed.like': {
@@ -2460,7 +2647,12 @@ export class EventProcessor {
             'likeCount',
             -1
           );
-          await this.storage.deletePostViewerState(like.postUri, like.userDid);
+          await this.storage.updatePostViewerState(like.postUri, like.userDid, {
+            likeUri: null,
+            updatedAt: new Date(),
+          });
+          await this.cacheService.invalidatePost(like.postUri);
+          await optimizedHydrator.invalidatePost(like.postUri, like.userDid);
         }
         break;
       }
@@ -2468,13 +2660,22 @@ export class EventProcessor {
         const repost = await this.storage.getRepost(uri);
         if (repost) {
           await this.storage.deleteRepost(uri);
-          await this.storage.deleteFeedItem(uri); // Delete corresponding feed item
+          await this.storage.deleteFeedItem(uri);
           await this.storage.incrementPostAggregation(
             repost.postUri,
             'repostCount',
             -1
           );
-          await this.storage.deletePostViewerState(
+          await this.storage.updatePostViewerState(
+            repost.postUri,
+            repost.userDid,
+            {
+              repostUri: null,
+              updatedAt: new Date(),
+            }
+          );
+          await this.cacheService.invalidatePost(repost.postUri);
+          await optimizedHydrator.invalidatePost(
             repost.postUri,
             repost.userDid
           );
@@ -2490,7 +2691,16 @@ export class EventProcessor {
             'bookmarkCount',
             -1
           );
-          await this.storage.deletePostViewerState(
+          await this.storage.updatePostViewerState(
+            bookmark.postUri,
+            bookmark.userDid,
+            {
+              bookmarked: false,
+              updatedAt: new Date(),
+            }
+          );
+          await this.cacheService.invalidatePost(bookmark.postUri);
+          await optimizedHydrator.invalidatePost(
             bookmark.postUri,
             bookmark.userDid
           );
@@ -2555,24 +2765,37 @@ export class EventProcessor {
         await this.storage.deleteLabelerService(uri);
         break;
       case 'com.atproto.label.label':
+      case 'com.atproto.label.record':
         await this.labelService.removeLabel(uri);
         break;
-      case 'app.bsky.feed.postgate':
-        // Post gates are deleted via direct db access (not in IStorage interface)
-        await this.storage.deletePost(uri); // PostGate deletion handled through post deletion cascade
+      case 'app.bsky.feed.postgate': {
+        const postUri = uri.replace(
+          '/app.bsky.feed.postgate/',
+          '/app.bsky.feed.post/'
+        );
+        await db.delete(postGates).where(eq(postGates.postUri, postUri));
+        await db
+          .update(posts)
+          .set({ hasPostGate: false })
+          .where(eq(posts.uri, postUri));
+        await this.cacheService.invalidatePost(postUri);
+        await optimizedHydrator.invalidatePost(postUri);
         break;
+      }
       case 'app.bsky.feed.threadgate': {
-        // Extract the post URI from the thread gate URI
         const postUri = uri.replace(
           '/app.bsky.feed.threadgate/',
           '/app.bsky.feed.post/'
         );
 
-        // Delete thread gate record
         await db.delete(threadGates).where(eq(threadGates.postUri, postUri));
+        await db
+          .update(posts)
+          .set({ hasThreadGate: false })
+          .where(eq(posts.uri, postUri));
 
-        // Invalidate thread gate cache for this post
         await this.cacheService.invalidateThreadGate(postUri);
+        await optimizedHydrator.invalidatePost(postUri);
 
         smartConsole.log(
           `[EVENT_PROCESSOR] Thread gate deleted for ${uri} (post: ${postUri})`
@@ -2583,34 +2806,94 @@ export class EventProcessor {
         await this.storage.deleteListBlock(uri);
         break;
       case 'app.bsky.notification.declaration':
-        // Notification declarations are not stored - no-op
         smartConsole.log(
           `[EVENT_PROCESSOR] Notification declaration deletion (no-op): ${uri}`
         );
         break;
       default:
-        // Handle unknown/custom record types
+        // Handle actor.status, chat.bsky.actor.declaration, and generic record types
         await this.storage.deleteGenericRecord(uri);
         break;
     }
   }
 
   /**
-   * Process post gate record
+   * Process post gate record (app.bsky.feed.postgate)
    */
   private async processPostGate(
     uri: string,
     _cid: string,
-    _repo: string,
-    _record: any
+    repo: string,
+    record: any
   ) {
-    // Post gates are typically stored as metadata on posts
-    // For now, we'll just log them as they're not critical for basic functionality
-    smartConsole.log(`[EVENT_PROCESSOR] Post gate processed: ${uri}`);
+    try {
+      await this.ensureUser(repo);
+      const postUri: string =
+        typeof record.post === 'string' && record.post.startsWith('at://')
+          ? record.post
+          : uri.replace('/app.bsky.feed.postgate/', '/app.bsky.feed.post/');
+
+      const hasDisableRule = Boolean(
+        Array.isArray(record.embeddingRules) &&
+        record.embeddingRules.some(
+          (r: any) => r?.$type === 'app.bsky.feed.postgate#disableRule'
+        )
+      );
+      const detachedEmbeddingUris: string[] = Array.isArray(
+        record.detachedEmbeddingUris
+      )
+        ? record.detachedEmbeddingUris.filter(
+            (u: unknown): u is string => typeof u === 'string'
+          )
+        : [];
+
+      const rulesPayload: {
+        disableRule?: string;
+        detachedEmbeddingUris?: string[];
+      } = {};
+      if (hasDisableRule) {
+        rulesPayload.disableRule = 'app.bsky.feed.postgate#disableRule';
+      }
+      if (detachedEmbeddingUris.length > 0) {
+        rulesPayload.detachedEmbeddingUris = detachedEmbeddingUris;
+      }
+
+      await db
+        .insert(postGates)
+        .values({
+          postUri,
+          createdAt: this.safeDate(record.createdAt),
+          embeddingRules: rulesPayload,
+        })
+        .onConflictDoUpdate({
+          target: postGates.postUri,
+          set: {
+            createdAt: this.safeDate(record.createdAt),
+            embeddingRules: rulesPayload,
+          },
+        });
+
+      await db
+        .update(posts)
+        .set({ hasPostGate: true })
+        .where(and(eq(posts.uri, postUri), eq(posts.authorDid, repo)));
+
+      await this.cacheService.invalidatePost(postUri);
+      await optimizedHydrator.invalidatePost(postUri);
+
+      smartConsole.log(
+        `[EVENT_PROCESSOR] Post gate processed: ${uri} for post ${postUri}`
+      );
+    } catch (error) {
+      smartConsole.error(
+        `[EVENT_PROCESSOR] Error processing post gate ${uri}:`,
+        error
+      );
+    }
   }
 
   /**
-   * Process thread gate record
+   * Process thread gate record (app.bsky.feed.threadgate)
    */
   private async processThreadGate(
     uri: string,
@@ -2619,15 +2902,11 @@ export class EventProcessor {
     record: any
   ) {
     try {
-      // Thread gate URI format: at://did/app.bsky.feed.threadgate/rkey
-      // The post URI is: at://did/app.bsky.feed.post/rkey
-      // Extract the post URI from the thread gate URI
-      const postUri = uri.replace(
-        '/app.bsky.feed.threadgate/',
-        '/app.bsky.feed.post/'
-      );
+      const postUri =
+        typeof record.post === 'string' && record.post.startsWith('at://')
+          ? record.post
+          : uri.replace('/app.bsky.feed.threadgate/', '/app.bsky.feed.post/');
 
-      // Extract rules from the thread gate record
       const allowMentions =
         record.allow?.some(
           (rule: any) => rule.$type === 'app.bsky.feed.threadgate#mentionRule'
@@ -2636,14 +2915,24 @@ export class EventProcessor {
         record.allow?.some(
           (rule: any) => rule.$type === 'app.bsky.feed.threadgate#followingRule'
         ) || false;
+      const allowFollowers =
+        record.allow?.some(
+          (rule: any) => rule.$type === 'app.bsky.feed.threadgate#followerRule'
+        ) || false;
       const listRules =
         record.allow?.filter(
           (rule: any) => rule.$type === 'app.bsky.feed.threadgate#listRule'
         ) || [];
       const allowListMembers = listRules.length > 0;
-      const allowListUris = listRules.map((rule: any) => rule.list);
+      const allowListUris = listRules
+        .map((rule: any) => rule.list)
+        .filter(Boolean);
+      const hiddenReplies: string[] = Array.isArray(record.hiddenReplies)
+        ? record.hiddenReplies.filter(
+            (u: unknown): u is string => typeof u === 'string'
+          )
+        : [];
 
-      // Store thread gate in database
       await db
         .insert(threadGates)
         .values({
@@ -2651,8 +2940,10 @@ export class EventProcessor {
           ownerDid: repo,
           allowMentions,
           allowFollowing,
+          allowFollowers,
           allowListMembers,
           allowListUris: allowListUris.length > 0 ? allowListUris : [],
+          hiddenReplies,
           createdAt: this.safeDate(record.createdAt),
         })
         .onConflictDoUpdate({
@@ -2660,14 +2951,22 @@ export class EventProcessor {
           set: {
             allowMentions,
             allowFollowing,
+            allowFollowers,
             allowListMembers,
             allowListUris: allowListUris.length > 0 ? allowListUris : [],
+            hiddenReplies,
             createdAt: this.safeDate(record.createdAt),
+            updatedAt: new Date(),
           },
         });
 
-      // Invalidate thread gate cache for this post
+      await db
+        .update(posts)
+        .set({ hasThreadGate: true })
+        .where(eq(posts.uri, postUri));
+
       await this.cacheService.invalidateThreadGate(postUri);
+      await optimizedHydrator.invalidatePost(postUri);
 
       smartConsole.log(
         `[EVENT_PROCESSOR] Thread gate processed: ${uri} for post ${postUri}`
@@ -2681,17 +2980,40 @@ export class EventProcessor {
   }
 
   /**
-   * Process list block record
+   * Process list block record (app.bsky.graph.listblock)
    */
   private async processListBlock(
     uri: string,
     _cid: string,
-    _repo: string,
-    _record: any
+    repo: string,
+    record: any
   ) {
-    // List blocks are already handled by the existing listBlocks table
-    // This is just a placeholder for the specific record type
-    smartConsole.log(`[EVENT_PROCESSOR] List block processed: ${uri}`);
+    try {
+      const blockerReady = await this.ensureUser(repo);
+      if (!blockerReady) {
+        return;
+      }
+      if (!record?.subject || typeof record.subject !== 'string') {
+        return;
+      }
+      await this.storage.createListBlock({
+        uri,
+        blockerDid: repo,
+        listUri: record.subject,
+        createdAt: this.safeDate(record.createdAt),
+      });
+      await this.cacheService.invalidateViewerRelationships(repo);
+      smartConsole.log(
+        `[EVENT_PROCESSOR] List block processed: ${uri} -> ${record.subject}`
+      );
+    } catch (error) {
+      if (!hasErrorCode(error, '23505')) {
+        smartConsole.error(
+          `[EVENT_PROCESSOR] Error processing list block ${uri}:`,
+          error
+        );
+      }
+    }
   }
 
   /**

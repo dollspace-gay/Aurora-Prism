@@ -5,8 +5,7 @@
 
 import { AtpAgent } from '@atproto/api';
 import { IdResolver } from '@atproto/identity';
-import { readCar, MemoryBlockstore } from '@atproto/repo';
-import { ReadableRepo } from '@atproto/repo/dist/readable-repo.js';
+import { readCar, MemoryBlockstore, Repo } from '@atproto/repo';
 import { EventProcessor } from './event-processor';
 import { storage } from '../storage';
 import { pdsDataFetcher } from './pds-data-fetcher';
@@ -62,8 +61,13 @@ function generateSyntheticCid(record: any, did: string, path: string): string {
     return result;
   };
 
-  const base32Hash = base32Encode(hashBuffer);
-  return `bafyrei${base32Hash}`;
+  // CIDv1 (0x01) + dag-cbor (0x71) + sha2-256 (0x12) + 32-byte length (0x20)
+  const cidBytes = Buffer.concat([
+    Buffer.from([0x01, 0x71, 0x12, 0x20]),
+    hashBuffer,
+  ]);
+  const base32Hash = base32Encode(cidBytes);
+  return `b${base32Hash}`;
 }
 
 export interface RepoBackfillProgress {
@@ -136,6 +140,65 @@ export class RepoBackfillService {
       );
       throw error;
     }
+  }
+
+  /**
+   * List repositories containing records in a specific collection (ATProto Sync v1.1)
+   */
+  async listReposByCollection(
+    collection: string,
+    limit: number = 500,
+    cursor?: string
+  ): Promise<{ cursor?: string; repos: Array<{ did: string }> }> {
+    const response = await this.agent.com.atproto.sync.listReposByCollection({
+      collection,
+      limit,
+      cursor,
+    });
+    return {
+      cursor: response.data.cursor,
+      repos: response.data.repos.map((repo) => ({ did: repo.did })),
+    };
+  }
+
+  /**
+   * Targeted backfill of repositories containing a specific lexicon collection
+   */
+  async backfillCollection(
+    collection: string,
+    maxRepos?: number
+  ): Promise<{ collection: string; reposProcessed: number }> {
+    let cursor: string | undefined;
+    let reposProcessed = 0;
+
+    do {
+      const remaining =
+        maxRepos !== undefined
+          ? Math.max(0, maxRepos - reposProcessed)
+          : undefined;
+      if (remaining === 0) break;
+
+      const pageLimit =
+        remaining !== undefined ? Math.min(500, remaining) : 500;
+      const page = await this.listReposByCollection(
+        collection,
+        pageLimit,
+        cursor
+      );
+      const dids = page.repos.map((r) => r.did);
+
+      for (let i = 0; i < dids.length; i += this.CONCURRENT_FETCHES) {
+        const batch = dids.slice(i, i + this.CONCURRENT_FETCHES);
+        await Promise.allSettled(
+          batch.map((did) => this.fetchAndProcessRepo(did))
+        );
+        reposProcessed += batch.length;
+      }
+
+      cursor = page.cursor;
+    } while (cursor);
+
+    return { collection, reposProcessed };
   }
 
   async start(): Promise<void> {
@@ -318,7 +381,7 @@ export class RepoBackfillService {
 
       // Create a blockstore and load the repo
       const blockstore = new MemoryBlockstore(blocks);
-      const repo = await ReadableRepo.load(blockstore, roots[0]);
+      const repo = await Repo.load(blockstore, roots[0]);
 
       // PHASE 1: Extract all unique DIDs that will be referenced
       console.log(
@@ -349,7 +412,8 @@ export class RepoBackfillService {
             collection === 'app.bsky.feed.like' ||
             collection === 'app.bsky.feed.repost' ||
             collection === 'app.bsky.feed.post' ||
-            collection === 'app.bsky.bookmark'
+            collection === 'app.bsky.bookmark' ||
+            collection === 'community.lexicon.bookmarks.bookmark'
           ) {
             // Extract subject URI DIDs
             if (record.subject?.uri) {

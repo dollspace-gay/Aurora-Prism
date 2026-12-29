@@ -5,26 +5,44 @@ import {
 } from '@atproto/oauth-client-node';
 import { JoseKey } from '@atproto/jwk-jose';
 import { generateKeyPairSync, webcrypto } from 'crypto';
+import { decodeDidWebHostAndPath, isLoopbackHost } from '../utils/atproto-keys';
 
-const getBaseUrl = () => {
+const DEFAULT_OAUTH_SCOPE =
+  process.env.OAUTH_SCOPE || 'atproto transition:generic';
+
+const getBaseUrlInfo = (): { baseUrl: string; isLoopback: boolean } => {
   if (process.env.APPVIEW_DID) {
     const appviewDid = process.env.APPVIEW_DID;
-    return appviewDid.startsWith('did:web:')
-      ? `https://${appviewDid.replace('did:web:', '')}`
-      : appviewDid;
+    if (appviewDid.startsWith('did:web:')) {
+      const { origin, isLoopback } = decodeDidWebHostAndPath(appviewDid);
+      return { baseUrl: origin, isLoopback };
+    }
+    try {
+      const u = new URL(appviewDid);
+      return { baseUrl: appviewDid, isLoopback: isLoopbackHost(u.host) };
+    } catch {
+      return { baseUrl: appviewDid, isLoopback: false };
+    }
   }
 
   if (process.env.REPLIT_DOMAINS) {
     const domain = process.env.REPLIT_DOMAINS.split(',')[0];
-    return `https://${domain}`;
+    return { baseUrl: `https://${domain}`, isLoopback: isLoopbackHost(domain) };
   }
 
-  return 'http://127.0.0.1:5000';
+  const port = process.env.PORT || '5000';
+  return { baseUrl: `http://127.0.0.1:${port}`, isLoopback: true };
 };
 
-const BASE_URL = getBaseUrl();
-const CLIENT_ID = `${BASE_URL}/client-metadata.json`;
-const CALLBACK_URL = `${BASE_URL}/api/auth/callback`;
+const { baseUrl: BASE_URL, isLoopback: IS_LOOPBACK_BASE } = getBaseUrlInfo();
+const LOOPBACK_REDIRECT_URL = BASE_URL.replace(
+  /^https?:\/\/localhost(:\d+)?/,
+  (_m, portPart) => `http://127.0.0.1${portPart || ''}`
+);
+const CALLBACK_URL = `${IS_LOOPBACK_BASE ? LOOPBACK_REDIRECT_URL : BASE_URL}/api/auth/callback`;
+const CLIENT_ID = IS_LOOPBACK_BASE
+  ? `http://localhost?redirect_uri=${encodeURIComponent(CALLBACK_URL)}&scope=${encodeURIComponent(DEFAULT_OAUTH_SCOPE)}`
+  : `${BASE_URL}/client-metadata.json`;
 
 class DatabaseStateStore {
   private readonly STATE_TTL = 10 * 60 * 1000;
@@ -174,6 +192,7 @@ class DatabaseSessionStore {
 
 export class OAuthService {
   private client: NodeOAuthClient | null = null;
+  private publicJwks: { keys: unknown[] } = { keys: [] };
   private initPromise: Promise<void>;
 
   constructor() {
@@ -245,22 +264,42 @@ export class OAuthService {
         return await JoseKey.fromImportable(privateKey, 'dpop');
       };
 
+      const clientMetadata = IS_LOOPBACK_BASE
+        ? {
+            client_id: CLIENT_ID,
+            client_name: 'AT Protocol AppView (Loopback)',
+            redirect_uris: [CALLBACK_URL] as [string, ...string[]],
+            grant_types: ['authorization_code', 'refresh_token'] as [
+              'authorization_code',
+              'refresh_token',
+            ],
+            scope: DEFAULT_OAUTH_SCOPE,
+            response_types: ['code'] as ['code'],
+            application_type: 'native' as const,
+            token_endpoint_auth_method: 'none' as const,
+            dpop_bound_access_tokens: true,
+          }
+        : {
+            client_id: CLIENT_ID,
+            client_name: 'AT Protocol AppView',
+            client_uri: BASE_URL,
+            redirect_uris: [CALLBACK_URL] as [string, ...string[]],
+            grant_types: ['authorization_code', 'refresh_token'] as [
+              'authorization_code',
+              'refresh_token',
+            ],
+            scope: DEFAULT_OAUTH_SCOPE,
+            response_types: ['code'] as ['code'],
+            application_type: 'web' as const,
+            token_endpoint_auth_method: 'private_key_jwt' as const,
+            token_endpoint_auth_signing_alg: 'ES256' as const,
+            dpop_bound_access_tokens: true,
+            jwks_uri: `${BASE_URL}/jwks.json`,
+          };
+
       this.client = new NodeOAuthClient({
-        clientMetadata: {
-          client_id: CLIENT_ID,
-          client_name: 'AT Protocol AppView',
-          client_uri: BASE_URL,
-          redirect_uris: [CALLBACK_URL],
-          grant_types: ['authorization_code', 'refresh_token'],
-          scope: 'atproto transition:generic',
-          response_types: ['code'],
-          application_type: 'web',
-          token_endpoint_auth_method: 'private_key_jwt',
-          token_endpoint_auth_signing_alg: 'ES256',
-          dpop_bound_access_tokens: true,
-          jwks_uri: `${BASE_URL}/jwks.json`,
-        },
-        keyset,
+        clientMetadata,
+        ...(IS_LOOPBACK_BASE ? {} : { keyset }),
         stateStore: new DatabaseStateStore(),
         sessionStore,
         runtimeImplementation: {
@@ -270,6 +309,9 @@ export class OAuthService {
           createKey,
         },
       });
+      this.publicJwks = {
+        keys: keyset.map((k) => k.publicJwk).filter(Boolean),
+      };
 
       console.log('[OAUTH] Client initialized successfully');
     } catch (error) {
@@ -291,12 +333,19 @@ export class OAuthService {
   }
 
   get jwks() {
-    return this.client?.jwks;
+    return this.client?.jwks ?? this.publicJwks;
   }
 
-  async initiateLogin(handle: string, state: string): Promise<string> {
+  async initiateLogin(
+    handle: string,
+    state: string,
+    scope?: string
+  ): Promise<string> {
     const client = await this.ensureInitialized();
-    const url = await client.authorize(handle, { state });
+    const url = await client.authorize(handle, {
+      state,
+      ...(scope ? { scope } : {}),
+    });
     return url.toString();
   }
 

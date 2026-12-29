@@ -5,7 +5,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- XRPC responses have dynamic AT Protocol structures */
 
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { storage } from '../../../storage';
+import { labelService } from '../../label';
 import { handleError } from '../utils/error-handler';
 import { maybeAvatar, serializePosts } from '../utils/serializers';
 import { getAuthenticatedDid, requireAuthDid } from '../utils/auth-helpers';
@@ -82,6 +84,9 @@ export async function getLikes(req: Request, res: Response): Promise<void> {
     }
 
     const userDids = likes.map((like) => like.userDid);
+    const acceptedSources = (
+      req as Request & { acceptedLabelerDids?: Set<string> }
+    ).acceptedLabelerDids;
 
     // Batch fetch all required data
     const [
@@ -89,7 +94,7 @@ export async function getLikes(req: Request, res: Response): Promise<void> {
       relationships,
       listMutes,
       listBlocks,
-      allLabels,
+      activeLabelsMap,
       listCounts,
       feedgenCounts,
       starterPackCounts,
@@ -105,7 +110,7 @@ export async function getLikes(req: Request, res: Response): Promise<void> {
       viewerDid
         ? storage.getListBlocksForUsers(viewerDid, userDids)
         : Promise.resolve(new Map()),
-      storage.getLabelsForSubjects(userDids),
+      labelService.getActiveLabelsForSubjects(userDids, acceptedSources),
       storage.getUsersListCounts(userDids),
       storage.getUsersFeedGeneratorCounts(userDids),
       Promise.all(
@@ -147,23 +152,18 @@ export async function getLikes(req: Request, res: Response): Promise<void> {
       });
     }
 
-    // Group labels by subject
-    const labelsBySubject = new Map<string, any[]>();
-    allLabels.forEach((label) => {
-      if (!labelsBySubject.has(label.subject)) {
-        labelsBySubject.set(label.subject, []);
-      }
-      labelsBySubject.get(label.subject)!.push(label);
-    });
-
     res.json({
       uri: params.uri,
-      cid: params.cid,
-      cursor,
+      ...(params.cid ? { cid: params.cid } : {}),
+      ...(cursor ? { cursor } : {}),
       likes: likes
         .map((like) => {
           const user = userMap.get(like.userDid);
           if (!user) return null;
+          const handle =
+            user.handle && !user.handle.startsWith('did:')
+              ? user.handle
+              : 'handle.invalid';
 
           const viewerState = viewerDid
             ? relationships.get(like.userDid)
@@ -211,8 +211,8 @@ export async function getLikes(req: Request, res: Response): Promise<void> {
           const profileView: any = {
             $type: 'app.bsky.actor.defs#profileView',
             did: user.did,
-            handle: user.handle,
-            displayName: user.displayName || user.handle,
+            handle,
+            displayName: user.displayName || handle,
           };
 
           // Add optional fields
@@ -249,16 +249,12 @@ export async function getLikes(req: Request, res: Response): Promise<void> {
             profileView.viewer = viewer;
           }
 
-          // Add labels
-          const labels = labelsBySubject.get(like.userDid) || [];
+          // Add active (non-negated) labels
+          const labels = activeLabelsMap.get(like.userDid) || [];
           if (labels.length > 0) {
-            profileView.labels = labels.map((l: any) => ({
-              src: l.src,
-              uri: l.uri,
-              val: l.val,
-              neg: l.neg,
-              cts: l.createdAt.toISOString(),
-            }));
+            profileView.labels = labels.map((l) =>
+              labelService.formatLabelView(l)
+            );
           }
 
           return {
@@ -303,6 +299,9 @@ export async function getRepostedBy(
     }
 
     const userDids = reposts.map((repost) => repost.userDid);
+    const acceptedSources = (
+      req as Request & { acceptedLabelerDids?: Set<string> }
+    ).acceptedLabelerDids;
 
     // Batch fetch all required data
     const [
@@ -310,7 +309,7 @@ export async function getRepostedBy(
       relationships,
       listMutes,
       listBlocks,
-      allLabels,
+      activeLabelsMap,
       listCounts,
       feedgenCounts,
       starterPackCounts,
@@ -326,7 +325,7 @@ export async function getRepostedBy(
       viewerDid
         ? storage.getListBlocksForUsers(viewerDid, userDids)
         : Promise.resolve(new Map()),
-      storage.getLabelsForSubjects(userDids),
+      labelService.getActiveLabelsForSubjects(userDids, acceptedSources),
       storage.getUsersListCounts(userDids),
       storage.getUsersFeedGeneratorCounts(userDids),
       Promise.all(
@@ -368,23 +367,18 @@ export async function getRepostedBy(
       });
     }
 
-    // Group labels by subject
-    const labelsBySubject = new Map<string, any[]>();
-    allLabels.forEach((label) => {
-      if (!labelsBySubject.has(label.subject)) {
-        labelsBySubject.set(label.subject, []);
-      }
-      labelsBySubject.get(label.subject)!.push(label);
-    });
-
     res.json({
       uri: params.uri,
-      cid: params.cid,
-      cursor,
+      ...(params.cid ? { cid: params.cid } : {}),
+      ...(cursor ? { cursor } : {}),
       repostedBy: reposts
         .map((repost) => {
           const user = userMap.get(repost.userDid);
           if (!user) return null;
+          const handle =
+            user.handle && !user.handle.startsWith('did:')
+              ? user.handle
+              : 'handle.invalid';
 
           const viewerState = viewerDid
             ? relationships.get(repost.userDid)
@@ -434,8 +428,8 @@ export async function getRepostedBy(
           const profileView: any = {
             $type: 'app.bsky.actor.defs#profileView',
             did: user.did,
-            handle: user.handle,
-            displayName: user.displayName || user.handle,
+            handle,
+            displayName: user.displayName || handle,
           };
 
           // Add optional fields
@@ -472,16 +466,12 @@ export async function getRepostedBy(
             profileView.viewer = viewer;
           }
 
-          // Add labels
-          const labels = labelsBySubject.get(repost.userDid) || [];
+          // Add active (non-negated) labels
+          const labels = activeLabelsMap.get(repost.userDid) || [];
           if (labels.length > 0) {
-            profileView.labels = labels.map((l: any) => ({
-              src: l.src,
-              uri: l.uri,
-              val: l.val,
-              neg: l.neg,
-              cts: l.createdAt.toISOString(),
-            }));
+            profileView.labels = labels.map((l) =>
+              labelService.formatLabelView(l)
+            );
           }
 
           return profileView;
@@ -626,9 +616,49 @@ export async function getActorLikes(
 
     res.json({
       feed,
-      cursor: cursor,
+      ...(cursor ? { cursor } : {}),
     });
   } catch (error) {
     handleError(res, error, 'getActorLikes');
+  }
+}
+
+const getPostVersionsSchema = z.object({
+  uri: z.string().regex(/^at:\/\//, 'Must be a valid AT-URI'),
+});
+
+/**
+ * Get the version history of a post
+ * GET /xrpc/app.bsky.feed.getPostVersions
+ */
+export async function getPostVersions(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const params = getPostVersionsSchema.parse(req.query);
+    const viewerDid = await getAuthenticatedDid(req);
+
+    const post = await storage.getPost(params.uri);
+    if (!post) {
+      res.status(404).json({
+        error: 'NotFound',
+        message: 'Post not found',
+      });
+      return;
+    }
+
+    const serialized = await serializePosts(
+      [post],
+      viewerDid || undefined,
+      req
+    );
+
+    res.json({
+      uri: params.uri,
+      versions: serialized,
+    });
+  } catch (error) {
+    handleError(res, error, 'getPostVersions');
   }
 }

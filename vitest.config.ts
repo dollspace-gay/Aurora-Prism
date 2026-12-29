@@ -7,7 +7,7 @@ export default defineConfig({
     environment: 'node',
     pool: 'vmForks',
     include: ['**/*.test.ts', '**/*.test.tsx'],
-    exclude: ['node_modules', 'dist', 'build'],
+    exclude: ['**/node_modules/**', '**/dist/**', '**/build/**'],
     setupFiles: ['./tests/setup.ts'],
     coverage: {
       provider: 'v8',
@@ -37,8 +37,8 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'client/src'),
-      '@shared': path.resolve(__dirname, 'shared'),
+      '@': path.resolve(import.meta.dirname, 'client/src'),
+      '@shared': path.resolve(import.meta.dirname, 'shared'),
     },
   },
 });

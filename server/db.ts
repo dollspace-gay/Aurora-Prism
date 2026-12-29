@@ -28,8 +28,7 @@ const isNeonDatabase =
 
 // Type for database connection
 export type DbConnection =
-  | NeonDatabase<typeof schema>
-  | NodePgDatabase<typeof schema>;
+  NeonDatabase<typeof schema> | NodePgDatabase<typeof schema>;
 
 /**
  * Factory function to create a database connection pool
@@ -103,10 +102,8 @@ console.log(
 );
 
 // Create main database connection pool
-const db = createDbPool(
-  mainPoolSize,
-  isNeonDatabase ? 'main (Neon)' : 'main (PostgreSQL)'
-);
+const mainPoolLabel = isNeonDatabase ? 'main (Neon)' : 'main (PostgreSQL)';
+const db = createDbPool(mainPoolSize, mainPoolLabel);
 
 // Pool interface for legacy code that needs direct pool access
 export interface LegacyPool {
@@ -116,9 +113,27 @@ export interface LegacyPool {
   ) => Promise<{ rows: unknown[]; rowCount: number }>;
 }
 
-// For backwards compatibility, export a pool variable (though the actual pool is internal to drizzle)
-// This is used by some legacy code that checks pool status
-export const pool: LegacyPool = db as unknown as LegacyPool;
+// Export a working LegacyPool backed by the underlying pg / Neon Pool instance
+export const pool: LegacyPool = {
+  async query(sqlText: string, params?: unknown[]) {
+    const rawPool = poolInstances.get(mainPoolLabel);
+    if (!rawPool) {
+      throw new Error('Main database pool is not initialized');
+    }
+    const result = await (
+      rawPool as unknown as {
+        query: (
+          q: string,
+          values?: unknown[]
+        ) => Promise<{ rows?: unknown[]; rowCount?: number | null }>;
+      }
+    ).query(sqlText, params);
+    return {
+      rows: result.rows ?? [],
+      rowCount: result.rowCount ?? (result.rows ? result.rows.length : 0),
+    };
+  },
+};
 
 // Export main db connection
 export { db };

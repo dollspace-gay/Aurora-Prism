@@ -5,13 +5,29 @@ import {
   likeSchema,
   repostSchema,
   profileSchema,
+  actorStatusSchema,
+  actorLinkSchema,
+  contentVisibilityDeclarationSchema,
   followSchema,
   blockSchema,
   feedGeneratorSchema,
+  postGateSchema,
+  threadGateSchema,
   starterPackSchema,
   listSchema,
   listItemSchema,
+  listBlockSchema,
+  referenceListOptOutSchema,
+  verificationSchema,
   labelerServiceSchema,
+  notificationDeclarationSchema,
+  chatDeclarationSchema,
+  labelRecordSchema,
+  lexiconSchemaRecordSchema,
+  memberspaceMemberSchema,
+  spacePolicySchema,
+  germDeclarationSchema,
+  resolveBuiltInLexiconSchema,
 } from '../../server/services/lexicon-validator';
 
 describe('LexiconValidator', () => {
@@ -502,10 +518,139 @@ describe('LexiconValidator', () => {
 
     it('should have version info for each lexicon', () => {
       const lexicons = validator.getSupportedLexicons();
+      expect(lexicons.length).toBe(26);
       lexicons.forEach((lexicon) => {
         expect(lexicon.name).toBeDefined();
         expect(lexicon.version).toBeDefined();
       });
+    });
+
+    it('should validate all 15 newly added @atproto/api@0.34.3 record lexicons', () => {
+      expect(() =>
+        actorStatusSchema.parse({
+          $type: 'app.bsky.actor.status',
+          status: 'app.bsky.actor.status#live',
+          durationMinutes: 60,
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        actorLinkSchema.parse({
+          $type: 'app.bsky.actor.link',
+          url: 'https://bsky.app',
+          title: 'Bluesky',
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        contentVisibilityDeclarationSchema.parse({
+          $type: 'app.bsky.actor.contentVisibilityDeclaration',
+          hideFromAlgorithmicRecommendations: true,
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        postGateSchema.parse({
+          $type: 'app.bsky.feed.postgate',
+          post: 'at://did:plc:abc/app.bsky.feed.post/123',
+          detachedEmbeddingUris: ['at://did:plc:def/app.bsky.feed.post/456'],
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        threadGateSchema.parse({
+          $type: 'app.bsky.feed.threadgate',
+          post: 'at://did:plc:abc/app.bsky.feed.post/123',
+          allow: [{ $type: 'app.bsky.feed.threadgate#followerRule' }],
+          hiddenReplies: [],
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        listBlockSchema.parse({
+          $type: 'app.bsky.graph.listblock',
+          subject: 'at://did:plc:abc/app.bsky.graph.list/123',
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        referenceListOptOutSchema.parse({
+          $type: 'app.bsky.graph.referencelistoptout',
+          subject: 'at://did:plc:abc/app.bsky.graph.list/123',
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        verificationSchema.parse({
+          $type: 'app.bsky.graph.verification',
+          subject: 'did:plc:abc',
+          handle: 'alice.bsky.social',
+          displayName: 'Alice',
+          createdAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        notificationDeclarationSchema.parse({
+          $type: 'app.bsky.notification.declaration',
+          allowSubscriptions: 'followers',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        chatDeclarationSchema.parse({
+          $type: 'chat.bsky.actor.declaration',
+          allowIncoming: 'following',
+          allowGroupInvites: 'following',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        labelRecordSchema.parse({
+          $type: 'com.atproto.label.record',
+          uri: 'at://did:plc:abc/app.bsky.feed.post/123',
+          val: 'porn',
+          cts: '2026-12-28T00:00:00.000Z',
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        lexiconSchemaRecordSchema.parse({
+          $type: 'com.atproto.lexicon.schema',
+          lexicon: 1,
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        memberspaceMemberSchema.parse({
+          $type: 'com.atproto.memberspace.member',
+          read: true,
+          write: false,
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        spacePolicySchema.parse({
+          $type: 'com.atproto.space.policy',
+          policy: { $type: 'com.atproto.personalspace.policy' },
+        })
+      ).not.toThrow();
+
+      expect(() =>
+        germDeclarationSchema.parse({
+          $type: 'com.germnetwork.declaration',
+          version: '1.0.0',
+          currentKey: new Uint8Array([1, 2, 3]),
+        })
+      ).not.toThrow();
+
+      expect(resolveBuiltInLexiconSchema('app.bsky.feed.post')).toBeDefined();
     });
   });
 });

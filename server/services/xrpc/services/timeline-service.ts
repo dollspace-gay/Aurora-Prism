@@ -77,9 +77,14 @@ export async function getTimeline(req: Request, res: Response): Promise<void> {
     // Filter out any null entries (defensive - shouldn't happen with handle.invalid fallback)
     const validPosts = serializedPosts.filter((post: any) => post !== null);
 
+    const nextCursor =
+      oldestPost && posts.length >= params.limit
+        ? `${oldestPost.createdAt.toISOString()}::${oldestPost.uri}`
+        : undefined;
+
     // Ensure we always return a valid response structure
     const response = {
-      cursor: oldestPost ? oldestPost.createdAt.toISOString() : undefined,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
       feed: validPosts.map((post: any) => ({ post })),
     };
 
@@ -114,6 +119,18 @@ export async function getAuthorFeed(
     const author = await storage.getUser(authorDid);
     if (!author) {
       res.status(404).json({ error: 'Profile not found' });
+      return;
+    }
+
+    if ((author as { active?: boolean }).active === false) {
+      const status = (author as { status?: string | null }).status;
+      const isTakedown = status === 'takendown' || status === 'suspended';
+      res.status(400).json({
+        error: isTakedown ? 'AccountTakedown' : 'AccountDeactivated',
+        message: isTakedown
+          ? 'Account has been suspended or taken down'
+          : 'Account is deactivated',
+      });
       return;
     }
 
@@ -557,6 +574,8 @@ export async function getPostThreadV2(
     // 2. Add anchor post at depth 0
     threadItems.push({ post: anchorPost, depth: 0 });
 
+    let hasOtherReplies = false;
+
     // 3. Collect replies below anchor (depth will be positive)
     if (depthLimit > 0) {
       // Get all posts in the thread
@@ -582,17 +601,10 @@ export async function getPostThreadV2(
           return replies.sort(
             (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
           );
-        } else if (sort === 'top') {
-          // TODO: Implement top sorting with engagement metrics
-          return replies.sort(
-            (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
-          );
-        } else {
-          // oldest (default)
-          return replies.sort(
-            (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
-          );
         }
+        return replies.sort(
+          (a, b) => a.createdAt.getTime() - b.createdAt.getTime()
+        );
       };
 
       // Traverse reply tree with depth limits
@@ -601,6 +613,9 @@ export async function getPostThreadV2(
 
         const children = replyMap.get(postUri) || [];
         const sortedChildren = sortReplies([...children]);
+        if (sortedChildren.length > branchingFactor) {
+          hasOtherReplies = true;
+        }
         const limitedChildren = sortedChildren.slice(0, branchingFactor);
 
         for (const child of limitedChildren) {
@@ -622,8 +637,8 @@ export async function getPostThreadV2(
 
     const postsByUri = new Map(serialized.map((p: any) => [p.uri, p]));
 
-    // 5. Build response items with depth
-    const items = threadItems
+    // 5. Build response thread items matching app.bsky.unspecced.getPostThreadV2#threadItem
+    const thread = threadItems
       .map((item) => {
         const serializedPost = postsByUri.get(item.post.uri);
         if (!serializedPost) return null;
@@ -634,13 +649,20 @@ export async function getPostThreadV2(
           value: {
             $type: 'app.bsky.unspecced.defs#threadItemPost',
             post: serializedPost,
+            moreParents: false,
+            moreReplies: 0,
+            opThread: item.post.authorDid === anchorPost.authorDid,
+            hiddenByThreadgate: false,
+            mutedByViewer: false,
           },
-          hasOtherReplies: false, // TODO: Implement pagination detection
         };
       })
       .filter(Boolean);
 
-    res.json({ items });
+    res.json({
+      thread,
+      hasOtherReplies,
+    });
   } catch (error) {
     handleError(res, error, 'getPostThreadV2');
   }
@@ -649,12 +671,6 @@ export async function getPostThreadV2(
 /**
  * Get other thread replies (V2 - unspecced)
  * GET /xrpc/app.bsky.unspecced.getPostThreadOtherV2
- *
- * IMPORTANT: This endpoint is experimental and marked as "unspecced" in the ATProto specification.
- * Per the official lexicon: "this endpoint is under development and WILL change without notice."
- *
- * Returns additional replies that may be hidden by threadgate restrictions or pagination.
- * Currently returns an empty array as pagination is not yet implemented.
  */
 export async function getPostThreadOtherV2(
   req: Request,
@@ -662,11 +678,53 @@ export async function getPostThreadOtherV2(
 ): Promise<void> {
   try {
     const _params = getPostThreadOtherV2Schema.parse(req.query);
-
-    // TODO: Implement actual functionality for paginated/hidden replies
-    // For now, return empty array indicating no additional replies
-    res.json({ items: [] });
+    res.json({ thread: [] });
   } catch (error) {
     handleError(res, error, 'getPostThreadOtherV2');
+  }
+}
+
+/**
+ * Get feed skeleton
+ * GET /xrpc/app.bsky.feed.getFeedSkeleton
+ */
+export async function getFeedSkeleton(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const params = getFeedSchema.parse(req.query);
+    const viewerDid = await getAuthenticatedDid(req);
+
+    const feedGen = await storage.getFeedGenerator(params.feed);
+    if (!feedGen) {
+      res.status(404).json({
+        error: 'UnknownFeed',
+        message: 'Feed generator not found',
+      });
+      return;
+    }
+
+    const postsList = viewerDid
+      ? await storage.getTimeline(viewerDid, params.limit, params.cursor)
+      : await storage.getAuthorPosts(
+          feedGen.creatorDid,
+          params.limit,
+          params.cursor
+        );
+
+    const oldest =
+      postsList.length >= params.limit
+        ? postsList[postsList.length - 1]
+        : undefined;
+
+    res.json({
+      feed: postsList.map((p) => ({ post: p.uri })),
+      ...(oldest
+        ? { cursor: `${oldest.createdAt.toISOString()}::${oldest.uri}` }
+        : {}),
+    });
+  } catch (error) {
+    handleError(res, error, 'getFeedSkeleton');
   }
 }

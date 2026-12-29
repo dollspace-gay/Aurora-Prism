@@ -73,8 +73,7 @@ export class DatabaseHealthService {
       `);
 
       const tableRow = tableCheck.rows[0] as
-        | { users_exists: boolean; posts_exists: boolean }
-        | undefined;
+        { users_exists: boolean; posts_exists: boolean } | undefined;
       metrics.tablesExist =
         tableRow?.users_exists === true && tableRow?.posts_exists === true;
 

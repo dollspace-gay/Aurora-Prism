@@ -5,7 +5,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- Embeds have dynamic structure per type */
 
 import { db } from '../../db';
-import { posts, users, postAggregations } from '../../../shared/schema';
+import {
+  posts,
+  users,
+  postAggregations,
+  postGates,
+} from '../../../shared/schema';
 import { eq, inArray } from 'drizzle-orm';
 import { VideoUriBuilder } from './video-uri-builder';
 import { CID } from 'multiformats/cid';
@@ -182,20 +187,33 @@ export class EmbedResolver {
       } else if (embed.$type === 'app.bsky.embed.video') {
         // Video
         resolved = this.resolveVideoEmbed(embed, post.authorDid);
+      } else if (embed.$type === 'app.bsky.embed.gallery') {
+        // Multi-media Gallery
+        resolved = this.resolveGalleryEmbed(embed, post.authorDid);
       }
 
       result.set(post.uri, resolved);
       this.cache.set(post.uri, resolved);
     }
 
-    // Fetch full post data for embedded records
+    // Fetch full post data and postGates for embedded records
     if (childUris.length > 0 && depth < this.MAX_DEPTH - 1) {
-      const childPosts = await db
-        .select()
-        .from(posts)
-        .leftJoin(users, eq(posts.authorDid, users.did))
-        .leftJoin(postAggregations, eq(posts.uri, postAggregations.postUri))
-        .where(inArray(posts.uri, childUris));
+      const [childPosts, childGates] = await Promise.all([
+        db
+          .select()
+          .from(posts)
+          .leftJoin(users, eq(posts.authorDid, users.did))
+          .leftJoin(postAggregations, eq(posts.uri, postAggregations.postUri))
+          .where(inArray(posts.uri, childUris)),
+        db
+          .select()
+          .from(postGates)
+          .where(inArray(postGates.postUri, childUris)),
+      ]);
+
+      const postGatesByUri = new Map(
+        childGates.map((g) => [g.postUri, g.embeddingRules])
+      );
 
       const childEmbeds = new Map<string, any>();
 
@@ -351,40 +369,40 @@ export class EmbedResolver {
       for (const [uri, embed] of Array.from(result.entries())) {
         if (embed && embed.$type === 'app.bsky.embed.record#view') {
           const recordUri = embed.record?.uri;
-          console.log(
-            `[EMBED_RESOLVER] Processing quote embed for ${uri}, recordUri: ${recordUri}`
+          const gateRules = recordUri
+            ? postGatesByUri.get(recordUri)
+            : undefined;
+          const isDetached = Boolean(
+            gateRules?.detachedEmbeddingUris?.includes(uri)
           );
-          if (recordUri && childEmbeds.has(recordUri)) {
-            const resolvedChild = childEmbeds.get(recordUri);
-            console.log(
-              `[EMBED_RESOLVER] ✓ Found resolved child for ${recordUri}, type: ${resolvedChild?.$type}`
-            );
-            embed.record = resolvedChild;
-          } else {
-            console.warn(
-              `[EMBED_RESOLVER] ✗ No resolved child found for ${recordUri}, childEmbeds has ${childEmbeds.size} items`
-            );
+          if (recordUri && isDetached) {
+            embed.record = {
+              $type: 'app.bsky.embed.record#viewDetached',
+              uri: recordUri,
+              detached: true,
+            };
+          } else if (recordUri && childEmbeds.has(recordUri)) {
+            embed.record = childEmbeds.get(recordUri);
           }
         } else if (
           embed &&
           embed.$type === 'app.bsky.embed.recordWithMedia#view'
         ) {
           const recordUri = embed.record?.record?.uri;
-          console.log(
-            `[EMBED_RESOLVER] Processing recordWithMedia for ${uri}, recordUri: ${recordUri}`
+          const gateRules = recordUri
+            ? postGatesByUri.get(recordUri)
+            : undefined;
+          const isDetached = Boolean(
+            gateRules?.detachedEmbeddingUris?.includes(uri)
           );
-          if (recordUri && childEmbeds.has(recordUri)) {
-            const resolvedChild = childEmbeds.get(recordUri);
-            console.log(
-              `[EMBED_RESOLVER] ✓ Found resolved child for recordWithMedia ${recordUri}, type: ${resolvedChild?.$type}`
-            );
-            // For recordWithMedia, the record field is already wrapped in app.bsky.embed.record#view
-            // We just need to update the nested record property
-            embed.record.record = resolvedChild;
-          } else {
-            console.warn(
-              `[EMBED_RESOLVER] ✗ No resolved child found for recordWithMedia ${recordUri}`
-            );
+          if (recordUri && isDetached) {
+            embed.record.record = {
+              $type: 'app.bsky.embed.record#viewDetached',
+              uri: recordUri,
+              detached: true,
+            };
+          } else if (recordUri && childEmbeds.has(recordUri)) {
+            embed.record.record = childEmbeds.get(recordUri);
           }
         }
       }
@@ -488,6 +506,38 @@ export class EmbedResolver {
     };
   }
 
+  private resolveGalleryEmbed(embed: any, authorDid: string): ResolvedEmbed {
+    const items = (embed.items || [])
+      .map((item: any) => {
+        const thumbnail = this.blobToCdnUrl(
+          item.image,
+          authorDid,
+          'feed_thumbnail'
+        );
+        const fullsize = this.blobToCdnUrl(
+          item.image,
+          authorDid,
+          'feed_fullsize'
+        );
+        if (!thumbnail || !fullsize) {
+          return null;
+        }
+        return {
+          $type: 'app.bsky.embed.gallery#viewImage',
+          thumbnail,
+          fullsize,
+          alt: item.alt || '',
+          aspectRatio: item.aspectRatio || { width: 1, height: 1 },
+        };
+      })
+      .filter((img: any) => img !== null);
+
+    return {
+      $type: 'app.bsky.embed.gallery#view',
+      items,
+    };
+  }
+
   private resolveMediaEmbed(media: any, authorDid: string): any {
     if (!media) return undefined;
 
@@ -497,6 +547,8 @@ export class EmbedResolver {
       return this.resolveExternalEmbed(media, authorDid);
     } else if (media.$type === 'app.bsky.embed.video') {
       return this.resolveVideoEmbed(media, authorDid);
+    } else if (media.$type === 'app.bsky.embed.gallery') {
+      return this.resolveGalleryEmbed(media, authorDid);
     }
 
     return undefined;

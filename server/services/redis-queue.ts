@@ -2,7 +2,7 @@ import Redis from 'ioredis';
 import { getErrorMessage } from '../utils/error-utils';
 
 export interface FirehoseEvent {
-  type: 'commit' | 'identity' | 'account';
+  type: 'commit' | 'identity' | 'account' | 'sync';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Firehose event data has dynamic structure from relay
   data: Record<string, any>;
   seq?: string;
@@ -25,6 +25,10 @@ class RedisQueue {
     errors: 0,
   };
   private flushInterval: NodeJS.Timeout | null = null;
+
+  isConnected(): boolean {
+    return Boolean(this.redis && this.isInitialized);
+  }
 
   async connect() {
     if (this.redis) {
@@ -255,7 +259,8 @@ class RedisQueue {
       ][]) {
         for (const [messageId, fields] of messages) {
           try {
-            const type = fields[1] as 'commit' | 'identity' | 'account';
+            const type = fields[1] as
+              'commit' | 'identity' | 'account' | 'sync';
             const data = JSON.parse(fields[3]);
             const seq = fields[5] || undefined;
 
@@ -468,7 +473,8 @@ class RedisQueue {
           if (claimed && claimed.length > 0) {
             for (const [claimedId, fields] of claimed as [string, string[]][]) {
               try {
-                const type = fields[1] as 'commit' | 'identity' | 'account';
+                const type = fields[1] as
+                  'commit' | 'identity' | 'account' | 'sync';
                 const data = JSON.parse(fields[3]);
                 const seq = fields[5] || undefined;
                 events.push({ type, data, seq, messageId: claimedId });

@@ -5,6 +5,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- XRPC responses have dynamic AT Protocol structures */
 
 import type { Request, Response } from 'express';
+import { createHash } from 'crypto';
 import { storage } from '../../../storage';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
@@ -35,6 +36,28 @@ function maybeAvatar(
   return url && typeof url === 'string' && url.trim() !== ''
     ? { avatar: url }
     : {};
+}
+
+function generateValidSyntheticCid(seed: string): string {
+  const hash = createHash('sha256').update(seed).digest();
+  // CIDv1 (0x01) + dag-cbor (0x71) + sha2-256 (0x12) + 32-byte length (0x20)
+  const bytes = Buffer.concat([Buffer.from([0x01, 0x71, 0x12, 0x20]), hash]);
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  let result = 'b';
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      result += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    result += alphabet[(value << (5 - bits)) & 31];
+  }
+  return result;
 }
 
 /**
@@ -116,16 +139,9 @@ export async function listNotifications(
         }
 
         // Validate that the notification subject still exists
-        let reasonSubject = notification.reasonSubject;
-        let record:
-          | {
-              $type: string;
-              text?: string;
-              createdAt?: string;
-              embed?: unknown;
-              facets?: unknown;
-            }
-          | { $type: string } = {
+        const cleanStoredUri = notification.uri.split('#')[0];
+        const reasonSubject = notification.reasonSubject;
+        let record: Record<string, unknown> = {
           $type: 'app.bsky.notification.defs#recordDeleted',
         };
 
@@ -135,7 +151,8 @@ export async function listNotifications(
             notification.reason === 'like' ||
             notification.reason === 'repost' ||
             notification.reason === 'reply' ||
-            notification.reason === 'quote'
+            notification.reason === 'quote' ||
+            notification.reason === 'mention'
           ) {
             const post = postsMap.get(reasonSubject);
             if (!post) {
@@ -148,37 +165,66 @@ export async function listNotifications(
               embed?: unknown;
               facets?: unknown;
             };
-            record = {
-              $type: 'app.bsky.feed.post',
-              text: postData.text,
-              createdAt: postData.createdAt.toISOString(),
-            };
-            if (postData.embed)
-              (record as { embed?: unknown }).embed = postData.embed;
-            if (postData.facets)
-              (record as { facets?: unknown }).facets = postData.facets;
+            if (notification.reason === 'like') {
+              record = {
+                $type: 'app.bsky.feed.like',
+                subject: {
+                  uri: reasonSubject,
+                  cid:
+                    (post as { cid?: string }).cid ||
+                    generateValidSyntheticCid(reasonSubject),
+                },
+                createdAt: notification.indexedAt.toISOString(),
+              };
+            } else if (notification.reason === 'repost') {
+              record = {
+                $type: 'app.bsky.feed.repost',
+                subject: {
+                  uri: reasonSubject,
+                  cid:
+                    (post as { cid?: string }).cid ||
+                    generateValidSyntheticCid(reasonSubject),
+                },
+                createdAt: notification.indexedAt.toISOString(),
+              };
+            } else {
+              record = {
+                $type: 'app.bsky.feed.post',
+                text: postData.text,
+                createdAt: postData.createdAt.toISOString(),
+              };
+              if (postData.embed) record.embed = postData.embed;
+              if (postData.facets) record.facets = postData.facets;
+            }
           }
-        } else {
-          // For notifications without a reasonSubject (like follows), create a fallback
-          reasonSubject = `at://${notification.authorDid}/app.bsky.graph.follow/${notification.indexedAt.getTime()}`;
+        } else if (notification.reason === 'follow') {
+          record = {
+            $type: 'app.bsky.graph.follow',
+            subject: userDid,
+            createdAt: notification.indexedAt.toISOString(),
+          };
         }
 
-        // Create proper AT URI based on notification reason
-        let notificationUri = reasonSubject;
+        // Create proper AT URI without fragment
+        let notificationUri =
+          cleanStoredUri && cleanStoredUri.startsWith('at://')
+            ? cleanStoredUri
+            : reasonSubject;
         if (!notificationUri) {
-          // For follow notifications, create a follow record URI
           if (notification.reason === 'follow') {
             notificationUri = `at://${notification.authorDid}/app.bsky.graph.follow/${notification.indexedAt.getTime()}`;
           } else {
-            // Fallback for other cases
             notificationUri = `at://${notification.authorDid}/app.bsky.feed.post/unknown`;
           }
         }
 
-        // Use the actual CID from the database if available, otherwise generate a placeholder
+        // Use the actual CID from the database if valid, otherwise generate a spec-valid CIDv1
         const notificationCid =
-          notification.cid ||
-          `bafkrei${Buffer.from(`${notification.uri}-${notification.indexedAt.getTime()}`).toString('base64url').slice(0, 44)}`;
+          notification.cid && !notification.cid.startsWith('at://')
+            ? notification.cid
+            : generateValidSyntheticCid(
+                `${notification.uri}-${notification.indexedAt.getTime()}`
+              );
 
         const authorData = author as {
           did: string;
@@ -205,23 +251,26 @@ export async function listNotifications(
         if (viewerState?.following) viewer.following = viewerState.following;
         if (viewerState?.followedBy) viewer.followedBy = viewerState.followedBy;
 
-        const view = {
+        const view: Record<string, unknown> = {
           $type: 'app.bsky.notification.listNotifications#notification',
           uri: notificationUri,
           cid: notificationCid,
           isRead: notification.isRead,
           indexedAt: notification.indexedAt.toISOString(),
           reason: notification.reason,
-          reasonSubject: reasonSubject, // Always a string now
+          ...(reasonSubject ? { reasonSubject } : {}),
           record: record || {
             $type: 'app.bsky.notification.defs#recordDeleted',
           },
           author: {
             $type: 'app.bsky.actor.defs#profileViewBasic',
             did: authorData.did,
-            handle: authorData.handle,
+            handle:
+              authorData.handle && !authorData.handle.startsWith('did:')
+                ? authorData.handle
+                : 'handle.invalid',
             displayName: authorData.displayName ?? authorData.handle,
-            pronouns: authorData.pronouns,
+            ...(authorData.pronouns ? { pronouns: authorData.pronouns } : {}),
             ...maybeAvatar(authorData.avatarUrl, authorData.did, req),
             viewer,
           },
@@ -244,7 +293,10 @@ export async function listNotifications(
         ).indexedAt.toISOString()
       : undefined;
 
-    res.json({ notifications: validItems, cursor });
+    res.json({
+      notifications: validItems,
+      ...(cursor ? { cursor } : {}),
+    });
   } catch (error) {
     console.error('[listNotifications] Error details:', error);
     console.error(
@@ -363,15 +415,29 @@ export async function getNotificationPreferences(
     getNotificationPreferencesSchema.parse(req.query);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
-    const prefs = await storage.getUserPreferences(userDid);
+
+    const userPrefs = await storage.getUserPreferences(userDid);
+    const prefs = (userPrefs as any)?.notificationPreferencesV2 || {
+      chat: { include: 'accepted', push: true },
+      follow: { list: true, push: true, include: 'all' },
+      like: { list: true, push: false, include: 'follows' },
+      mention: { list: true, push: true, include: 'all' },
+      reply: { list: true, push: true, include: 'all' },
+      repost: { list: true, push: false, include: 'follows' },
+      quote: { list: true, push: true, include: 'all' },
+      likeViaRepost: { list: false, push: false, include: 'all' },
+      repostViaRepost: { list: false, push: false, include: 'all' },
+      starterpackJoined: { list: true, push: false },
+      subscribedPost: { list: true, push: true },
+      unverified: { list: true, push: false },
+      verified: { list: true, push: true },
+    };
+
     res.json({
-      preferences: [
-        {
-          $type: 'app.bsky.notification.defs#preferences',
-          priority: !!(prefs as { notificationPriority?: boolean })
-            ?.notificationPriority,
-        },
-      ],
+      preferences: {
+        $type: 'app.bsky.notification.defs#preferences',
+        ...prefs,
+      },
     });
   } catch (error) {
     handleError(res, error, 'getNotificationPreferences');
@@ -670,8 +736,8 @@ export async function putActivitySubscription(
     const rkey = body.subject.replace(/[^a-zA-Z0-9]/g, '-');
     const uri = `at://${userDid}/app.bsky.notification.activitySubscription/${rkey}`;
 
-    // Generate a CID (in production, this would be calculated from the record)
-    const cid = `bafyrei${Buffer.from(`${uri}-${Date.now()}`).toString('base64url').slice(0, 44)}`;
+    // Generate a valid CIDv1
+    const cid = generateValidSyntheticCid(`${uri}-${Date.now()}`);
 
     // Check if subscription already exists
     const existing = await storage.getActivitySubscription(uri);
@@ -707,5 +773,256 @@ export async function putActivitySubscription(
     });
   } catch (error) {
     handleError(res, error, 'putActivitySubscription');
+  }
+}
+
+/**
+ * Get pre-grouped notifications
+ * GET /xrpc/app.bsky.notification.getGroupedNotifications
+ */
+export async function getGroupedNotifications(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const limitRaw = req.query.limit ? Number(req.query.limit) : 30;
+    const limit = Number.isFinite(limitRaw)
+      ? Math.min(Math.max(Math.trunc(limitRaw), 1), 50)
+      : 30;
+    const cursor =
+      typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
+    const feed = typeof req.query.feed === 'string' ? req.query.feed : 'all';
+
+    const userDid = await requireAuthDid(req, res);
+    if (!userDid) return;
+
+    const notificationsList = await storage.getNotifications(
+      userDid,
+      limit * 2,
+      cursor
+    );
+
+    if (notificationsList.length === 0) {
+      res.json({
+        groups: [],
+        relatedViews: [],
+      });
+      return;
+    }
+
+    const actorDids = new Set<string>();
+    const postUris = new Set<string>();
+
+    for (const n of notificationsList) {
+      actorDids.add(n.authorDid);
+      if (n.reasonSubject && n.reasonSubject.includes('/app.bsky.feed.post/')) {
+        postUris.add(n.reasonSubject);
+      }
+      if (n.uri && n.uri.includes('/app.bsky.feed.post/')) {
+        const cleanUri = n.uri.split('#')[0];
+        postUris.add(cleanUri);
+      }
+    }
+
+    const { serializePosts } = await import('../utils/serializers');
+    const [authors, relationships, rawPosts] = await Promise.all([
+      storage.getUsers(Array.from(actorDids)),
+      storage.getRelationships(userDid, Array.from(actorDids)),
+      storage.getPosts(Array.from(postUris)),
+    ]);
+
+    for (const p of rawPosts) {
+      if (p.parentUri) postUris.add(p.parentUri);
+    }
+    const allPosts = await storage.getPosts(Array.from(postUris));
+    const postMap = new Map(allPosts.map((p) => [p.uri, p]));
+    const serializedPosts = (await serializePosts(
+      allPosts,
+      userDid,
+      req
+    )) as Array<Record<string, unknown>>;
+    const serializedPostMap = new Map(
+      serializedPosts.map((p) => [p.uri as string, p])
+    );
+
+    const relatedViewsMap = new Map<string, Record<string, unknown>>();
+    for (const a of authors) {
+      const rel = relationships.get(a.did);
+      const handle =
+        a.handle && !a.handle.startsWith('did:') ? a.handle : 'handle.invalid';
+      relatedViewsMap.set(`actor:${a.did}`, {
+        $type: 'app.bsky.actor.defs#profileViewBasic',
+        did: a.did,
+        handle,
+        displayName: a.displayName || handle,
+        ...maybeAvatar(a.avatarUrl, a.did, req),
+        viewer: {
+          muted: Boolean(rel?.muting),
+          blockedBy: Boolean(rel?.blockedBy),
+          ...(rel?.blocking ? { blocking: rel.blocking } : {}),
+          ...(rel?.following ? { following: rel.following } : {}),
+          ...(rel?.followedBy ? { followedBy: rel.followedBy } : {}),
+        },
+      });
+    }
+    for (const [uri, pView] of serializedPostMap.entries()) {
+      relatedViewsMap.set(`post:${uri}`, {
+        $type: 'app.bsky.feed.defs#postView',
+        ...pView,
+      });
+    }
+
+    const groups: Array<Record<string, unknown>> = [];
+    const likeGroups = new Map<string, typeof notificationsList>();
+    const repostGroups = new Map<string, typeof notificationsList>();
+    const followItems: typeof notificationsList = [];
+
+    for (const n of notificationsList) {
+      if (feed === 'followers' && n.reason !== 'follow') continue;
+      if (
+        feed === 'conversations' &&
+        !['reply', 'mention', 'quote'].includes(n.reason)
+      ) {
+        continue;
+      }
+
+      if (n.reason === 'like' && n.reasonSubject) {
+        const arr = likeGroups.get(n.reasonSubject) || [];
+        arr.push(n);
+        likeGroups.set(n.reasonSubject, arr);
+      } else if (n.reason === 'repost' && n.reasonSubject) {
+        const arr = repostGroups.get(n.reasonSubject) || [];
+        arr.push(n);
+        repostGroups.set(n.reasonSubject, arr);
+      } else if (n.reason === 'follow') {
+        if (feed === 'followers') {
+          groups.push({
+            id: `follow-${n.id}`,
+            isRead: n.isRead,
+            indexedAt: n.indexedAt.toISOString(),
+            count: 1,
+            kind: {
+              $type:
+                'app.bsky.notification.getGroupedNotifications#followGroup',
+              items: [{ actor: n.authorDid }],
+            },
+          });
+        } else {
+          followItems.push(n);
+        }
+      } else if (n.reason === 'reply' && n.reasonSubject) {
+        const post = postMap.get(n.reasonSubject);
+        if (post && post.parentUri) {
+          groups.push({
+            id: `reply-${n.id}`,
+            isRead: n.isRead,
+            indexedAt: n.indexedAt.toISOString(),
+            count: 1,
+            kind: {
+              $type:
+                'app.bsky.notification.getGroupedNotifications#replyNotification',
+              post: n.reasonSubject,
+              parent: post.parentUri,
+            },
+          });
+        }
+      } else if (n.reason === 'quote' && n.reasonSubject) {
+        const post = postMap.get(n.reasonSubject);
+        groups.push({
+          id: `quote-${n.id}`,
+          isRead: n.isRead,
+          indexedAt: n.indexedAt.toISOString(),
+          count: 1,
+          kind: {
+            $type:
+              'app.bsky.notification.getGroupedNotifications#quoteNotification',
+            post: n.reasonSubject,
+            ...(post?.parentUri ? { parent: post.parentUri } : {}),
+          },
+        });
+      } else if (n.reason === 'mention' && n.reasonSubject) {
+        const post = postMap.get(n.reasonSubject);
+        groups.push({
+          id: `mention-${n.id}`,
+          isRead: n.isRead,
+          indexedAt: n.indexedAt.toISOString(),
+          count: 1,
+          kind: {
+            $type:
+              'app.bsky.notification.getGroupedNotifications#mentionNotification',
+            post: n.reasonSubject,
+            ...(post?.parentUri ? { parent: post.parentUri } : {}),
+          },
+        });
+      }
+    }
+
+    for (const [postUri, list] of likeGroups.entries()) {
+      const newest = list[0];
+      const uniqueActors = Array.from(new Set(list.map((i) => i.authorDid)));
+      groups.push({
+        id: `like-${newest.id}`,
+        isRead: list.every((i) => i.isRead),
+        indexedAt: newest.indexedAt.toISOString(),
+        count: uniqueActors.length,
+        kind: {
+          $type: 'app.bsky.notification.getGroupedNotifications#likeGroup',
+          post: postUri,
+          items: uniqueActors.map((actor) => ({ actor })),
+        },
+      });
+    }
+
+    for (const [postUri, list] of repostGroups.entries()) {
+      const newest = list[0];
+      const uniqueActors = Array.from(new Set(list.map((i) => i.authorDid)));
+      groups.push({
+        id: `repost-${newest.id}`,
+        isRead: list.every((i) => i.isRead),
+        indexedAt: newest.indexedAt.toISOString(),
+        count: uniqueActors.length,
+        kind: {
+          $type: 'app.bsky.notification.getGroupedNotifications#repostGroup',
+          post: postUri,
+          items: uniqueActors.map((actor) => ({ actor })),
+        },
+      });
+    }
+
+    if (followItems.length > 0) {
+      const newest = followItems[0];
+      const uniqueActors = Array.from(
+        new Set(followItems.map((i) => i.authorDid))
+      );
+      groups.push({
+        id: `follows-${newest.id}`,
+        isRead: followItems.every((i) => i.isRead),
+        indexedAt: newest.indexedAt.toISOString(),
+        count: uniqueActors.length,
+        kind: {
+          $type: 'app.bsky.notification.getGroupedNotifications#followGroup',
+          items: uniqueActors.map((actor) => ({ actor })),
+        },
+      });
+    }
+
+    groups.sort((a, b) =>
+      String(b.indexedAt).localeCompare(String(a.indexedAt))
+    );
+    const slicedGroups = groups.slice(0, limit);
+    const nextCursor =
+      notificationsList.length >= limit * 2
+        ? notificationsList[
+            notificationsList.length - 1
+          ].indexedAt.toISOString()
+        : undefined;
+
+    res.json({
+      groups: slicedGroups,
+      relatedViews: Array.from(relatedViewsMap.values()),
+      ...(nextCursor ? { cursor: nextCursor } : {}),
+    });
+  } catch (error) {
+    handleError(res, error, 'getGroupedNotifications');
   }
 }

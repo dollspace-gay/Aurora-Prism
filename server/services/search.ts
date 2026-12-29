@@ -1,9 +1,15 @@
 import { pool, db } from '../db';
 import { users } from '../../shared/schema';
-import { ilike } from 'drizzle-orm';
-import { sql } from 'drizzle-orm';
+import { ilike, sql } from 'drizzle-orm';
 import { storage } from '../storage';
 import { contentFilter } from './content-filter';
+
+export class InvalidSearchCursorError extends Error {
+  constructor(message = 'Malformed pagination cursor') {
+    super(message);
+    this.name = 'InvalidSearchCursorError';
+  }
+}
 
 export interface PostSearchResult {
   uri: string;
@@ -29,12 +35,27 @@ export interface ActorSearchResult {
   rank: number;
 }
 
+function parseValidDate(value: string, label: string): Date {
+  const ts = Date.parse(value);
+  if (Number.isNaN(ts)) {
+    throw new InvalidSearchCursorError(`Invalid ${label} timestamp`);
+  }
+  return new Date(ts);
+}
+
+function parseValidNumberCursor(cursor: string): number {
+  const num = Number(cursor);
+  if (!Number.isFinite(num)) {
+    throw new InvalidSearchCursorError('Malformed pagination cursor');
+  }
+  return num;
+}
+
 class SearchService {
+  private pgTrgmSupported: boolean | null = null;
+
   /**
    * Search for posts using full-text search with PostgreSQL
-   * @param query - Search query string
-   * @param options - Search options including filters and pagination
-   * @param userDid - Optional user DID for personalized filtering
    */
   async searchPosts(
     query: string,
@@ -72,33 +93,32 @@ class SearchService {
       return { posts: [] };
     }
 
+    const vectorExpr = `COALESCE(search_vector, to_tsvector('english', COALESCE(text, '')))`;
+
     // Build WHERE conditions
     const conditions: string[] = [
-      `search_vector @@ plainto_tsquery('english', $1)`,
+      `(${vectorExpr} @@ plainto_tsquery('english', $1) OR text ILIKE '%' || $1 || '%')`,
     ];
     const params: (string | Date | number)[] = [trimmedQuery];
     let paramIndex = 2;
 
-    // Time range filters
     if (since) {
       conditions.push(`created_at >= $${paramIndex}`);
-      params.push(new Date(since));
+      params.push(parseValidDate(since, 'since'));
       paramIndex++;
     }
     if (until) {
       conditions.push(`created_at <= $${paramIndex}`);
-      params.push(new Date(until));
+      params.push(parseValidDate(until, 'until'));
       paramIndex++;
     }
 
-    // Author filter
     if (author) {
       conditions.push(`author_did = $${paramIndex}`);
       params.push(author);
       paramIndex++;
     }
 
-    // Mentions filter - check if text contains the DID or handle
     if (mentions) {
       conditions.push(
         `(text ILIKE $${paramIndex} OR embed::text ILIKE $${paramIndex})`
@@ -107,53 +127,54 @@ class SearchService {
       paramIndex++;
     }
 
-    // Language filter (stored in langs column)
+    // langs is stored as jsonb in shared/schema.ts
     if (lang) {
-      conditions.push(`langs @> ARRAY[$${paramIndex}]::varchar[]`);
+      conditions.push(
+        `COALESCE(langs, '[]'::jsonb) @> to_jsonb($${paramIndex}::text)`
+      );
       params.push(lang);
       paramIndex++;
     }
 
-    // Domain filter - check if embed contains domain
     if (domain) {
       conditions.push(`embed::text ILIKE $${paramIndex}`);
       params.push(`%${domain}%`);
       paramIndex++;
     }
 
-    // URL filter - check if embed contains URL
     if (url) {
       conditions.push(`embed::text ILIKE $${paramIndex}`);
       params.push(`%${url}%`);
       paramIndex++;
     }
 
-    // Tag filter - check if tags column contains any of the specified tags
+    // tags is stored as jsonb array in shared/schema.ts
     if (tag && tag.length > 0) {
-      conditions.push(
-        `tags && ARRAY[${tag.map((_, i) => `$${paramIndex + i}`).join(', ')}]::varchar[]`
+      const tagChecks = tag.map(
+        (_, i) =>
+          `COALESCE(tags, '[]'::jsonb) @> to_jsonb($${paramIndex + i}::text)`
       );
+      conditions.push(`(${tagChecks.join(' OR ')})`);
       params.push(...tag);
       paramIndex += tag.length;
     }
 
-    // Determine sort and cursor handling
     let orderBy: string;
     let cursorCondition: string | null = null;
+    const rankExpr = `GREATEST(ts_rank(${vectorExpr}, plainto_tsquery('english', $1)), 0.0001)`;
 
     if (sort === 'latest') {
-      orderBy = 'ORDER BY created_at DESC';
+      orderBy = 'ORDER BY created_at DESC, uri DESC';
       if (cursor) {
         cursorCondition = `created_at < $${paramIndex}`;
-        params.push(new Date(cursor));
+        params.push(parseValidDate(cursor, 'cursor'));
         paramIndex++;
       }
     } else {
-      // Default: sort by relevance (top)
-      orderBy = `ORDER BY ts_rank(search_vector, plainto_tsquery('english', $1)) DESC`;
+      orderBy = `ORDER BY ${rankExpr} DESC, created_at DESC`;
       if (cursor) {
-        cursorCondition = `ts_rank(search_vector, plainto_tsquery('english', $1)) < $${paramIndex}`;
-        params.push(parseFloat(cursor));
+        cursorCondition = `${rankExpr} < $${paramIndex}`;
+        params.push(parseValidNumberCursor(cursor));
         paramIndex++;
       }
     }
@@ -162,7 +183,6 @@ class SearchService {
       conditions.push(cursorCondition);
     }
 
-    // Build and execute query
     const sqlQuery = `
       SELECT
         uri,
@@ -174,7 +194,7 @@ class SearchService {
         root_uri as "rootUri",
         created_at as "createdAt",
         indexed_at as "indexedAt",
-        ${sort === 'top' ? `ts_rank(search_vector, plainto_tsquery('english', $1)) as rank` : `EXTRACT(EPOCH FROM created_at) as rank`}
+        ${sort === 'top' ? `${rankExpr} as rank` : `EXTRACT(EPOCH FROM created_at) as rank`}
       FROM posts
       WHERE ${conditions.join(' AND ')}
       ${orderBy}
@@ -183,16 +203,21 @@ class SearchService {
     params.push(limit + 1);
 
     const queryResult = await pool.query(sqlQuery, params);
-    const results = {
-      rows: queryResult.rows as (PostSearchResult & { rank: number })[],
-    };
+    const rows = (
+      queryResult.rows as (PostSearchResult & { rank: number })[]
+    ).map((row) => ({
+      ...row,
+      createdAt:
+        row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+      indexedAt:
+        row.indexedAt instanceof Date ? row.indexedAt : new Date(row.indexedAt),
+    }));
 
-    // Apply content filtering if user is authenticated
-    let filteredResults = results.rows;
+    let filteredResults = rows;
     if (userDid) {
       const settings = await storage.getUserSettings(userDid);
       if (settings) {
-        filteredResults = results.rows.filter((post) => {
+        filteredResults = rows.filter((post) => {
           const filterResult = contentFilter.wouldFilter(
             post as unknown as Parameters<typeof contentFilter.wouldFilter>[0],
             settings
@@ -202,7 +227,6 @@ class SearchService {
       }
     }
 
-    // Determine pagination
     const hasMore = filteredResults.length > limit;
     const postsToReturn = filteredResults.slice(0, limit);
     const nextCursor =
@@ -213,16 +237,13 @@ class SearchService {
         : undefined;
 
     return {
-      posts: postsToReturn as PostSearchResult[],
+      posts: postsToReturn,
       cursor: nextCursor,
     };
   }
 
   /**
-   * Search for actors (users) using full-text search
-   * @param query - Search query string
-   * @param limit - Maximum number of results (default 25)
-   * @param cursor - Pagination cursor (rank threshold)
+   * Search for actors (users) using pg_trgm + full-text search, with automatic fallback when pg_trgm is unavailable
    */
   async searchActors(
     query: string,
@@ -235,39 +256,124 @@ class SearchService {
       return { actors: [] };
     }
 
-    // Use trigram search for handles (substring matching) combined with full-text search
-    // This allows finding "kawanishi" within "kawanishitakumi.bsky.social"
-    const cursorCondition = cursor
-      ? sql`AND (
-          GREATEST(
-            similarity(handle, ${trimmedQuery}),
-            ts_rank(search_vector, plainto_tsquery('simple', ${trimmedQuery}))
-          ) < ${parseFloat(cursor)}
-        )`
-      : sql``;
+    const numericCursor =
+      cursor !== undefined ? parseValidNumberCursor(cursor) : undefined;
 
-    // Execute search using trigram similarity + full-text search
+    if (this.pgTrgmSupported !== false) {
+      try {
+        const cursorCondition =
+          numericCursor !== undefined
+            ? sql`AND (
+                GREATEST(
+                  similarity(handle, ${trimmedQuery}),
+                  ts_rank(
+                    COALESCE(search_vector, to_tsvector('simple', COALESCE(handle, '') || ' ' || COALESCE(display_name, '') || ' ' || COALESCE(description, ''))),
+                    plainto_tsquery('simple', ${trimmedQuery})
+                  )
+                ) < ${numericCursor}
+              )`
+            : sql``;
+
+        const results = await db.execute(sql`
+          SELECT
+            did,
+            handle,
+            display_name as "displayName",
+            avatar_url as "avatarUrl",
+            description,
+            GREATEST(
+              similarity(handle, ${trimmedQuery}),
+              ts_rank(
+                COALESCE(search_vector, to_tsvector('simple', COALESCE(handle, '') || ' ' || COALESCE(display_name, '') || ' ' || COALESCE(description, ''))),
+                plainto_tsquery('simple', ${trimmedQuery})
+              )
+            ) as rank
+          FROM users
+          WHERE
+            handle % ${trimmedQuery}
+            OR handle ILIKE ${'%' + trimmedQuery + '%'}
+            OR display_name ILIKE ${'%' + trimmedQuery + '%'}
+            OR COALESCE(search_vector, to_tsvector('simple', COALESCE(handle, '') || ' ' || COALESCE(display_name, '') || ' ' || COALESCE(description, ''))) @@ plainto_tsquery('simple', ${trimmedQuery})
+            ${cursorCondition}
+          ORDER BY rank DESC, did ASC
+          LIMIT ${limit + 1}
+        `);
+
+        this.pgTrgmSupported = true;
+        const rows = results.rows as unknown as (ActorSearchResult & {
+          rank: number;
+        })[];
+        const hasMore = rows.length > limit;
+        const actorsToReturn = rows.slice(0, limit);
+        const nextCursor =
+          hasMore && actorsToReturn.length > 0
+            ? actorsToReturn[actorsToReturn.length - 1].rank.toString()
+            : undefined;
+
+        return {
+          actors: actorsToReturn,
+          cursor: nextCursor,
+        };
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          code === '42883' ||
+          msg.includes('similarity') ||
+          msg.includes('operator does not exist')
+        ) {
+          this.pgTrgmSupported = false;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // Fallback search without pg_trgm
+    const escapedLike =
+      '%' + trimmedQuery.toLowerCase().replace(/[%_\\]/g, '\\$&') + '%';
+    const prefixLike =
+      trimmedQuery.toLowerCase().replace(/[%_\\]/g, '\\$&') + '%';
+    const rankSql = sql`GREATEST(
+      CASE
+        WHEN LOWER(handle) = LOWER(${trimmedQuery}) THEN 1.0
+        WHEN LOWER(handle) LIKE ${prefixLike} THEN 0.85
+        WHEN LOWER(COALESCE(display_name, '')) LIKE ${prefixLike} THEN 0.75
+        WHEN LOWER(handle) LIKE ${escapedLike} THEN 0.6
+        WHEN LOWER(COALESCE(display_name, '')) LIKE ${escapedLike} THEN 0.5
+        ELSE 0.1
+      END,
+      ts_rank(
+        COALESCE(search_vector, to_tsvector('simple', COALESCE(handle, '') || ' ' || COALESCE(display_name, '') || ' ' || COALESCE(description, ''))),
+        plainto_tsquery('simple', ${trimmedQuery})
+      )
+    )`;
+
+    const fallbackCursorCond =
+      numericCursor !== undefined
+        ? sql`AND (${rankSql}) < ${numericCursor}`
+        : sql``;
+
     const results = await db.execute(sql`
-      SELECT 
+      SELECT
         did,
         handle,
         display_name as "displayName",
         avatar_url as "avatarUrl",
         description,
-        GREATEST(
-          similarity(handle, ${trimmedQuery}),
-          ts_rank(search_vector, plainto_tsquery('simple', ${trimmedQuery}))
-        ) as rank
+        ${rankSql} as rank
       FROM users
-      WHERE 
-        handle % ${trimmedQuery}
-        OR search_vector @@ plainto_tsquery('simple', ${trimmedQuery})
-        ${cursorCondition}
-      ORDER BY rank DESC
+      WHERE (
+        LOWER(handle) LIKE ${escapedLike}
+        OR LOWER(COALESCE(display_name, '')) LIKE ${escapedLike}
+        OR LOWER(COALESCE(description, '')) LIKE ${escapedLike}
+        OR COALESCE(search_vector, to_tsvector('simple', COALESCE(handle, '') || ' ' || COALESCE(display_name, '') || ' ' || COALESCE(description, ''))) @@ plainto_tsquery('simple', ${trimmedQuery})
+      )
+      ${fallbackCursorCond}
+      ORDER BY rank DESC, did ASC
       LIMIT ${limit + 1}
     `);
 
-    // Determine pagination
     const rows = results.rows as unknown as (ActorSearchResult & {
       rank: number;
     })[];
@@ -286,8 +392,6 @@ class SearchService {
 
   /**
    * Typeahead search for actors (prefix matching on handle)
-   * @param query - Search prefix
-   * @param limit - Maximum number of results (default 10)
    */
   async searchActorsTypeahead(
     query: string,
@@ -296,14 +400,12 @@ class SearchService {
     const sanitizedQuery = query
       .trim()
       .toLowerCase()
-      // Escape LIKE special characters to prevent pattern injection
       .replace(/[%_\\]/g, '\\$&');
 
     if (!sanitizedQuery) {
       return [];
     }
 
-    // Use ILIKE for prefix matching on handle (more performant for typeahead)
     const results = await db
       .select({
         did: users.did,
@@ -311,10 +413,12 @@ class SearchService {
         displayName: users.displayName,
         avatarUrl: users.avatarUrl,
         description: users.description,
-        rank: sql<number>`1.0`, // Fixed rank for typeahead
+        rank: sql<number>`1.0`,
       })
       .from(users)
-      .where(ilike(users.handle, `${sanitizedQuery}%`))
+      .where(
+        sql`(${ilike(users.handle, `${sanitizedQuery}%`)} OR ${ilike(users.displayName, `${sanitizedQuery}%`)})`
+      )
       .orderBy(users.handle)
       .limit(limit);
 

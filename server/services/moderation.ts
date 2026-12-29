@@ -26,12 +26,7 @@ export class ModerationService {
     subject: string;
     subjectType: 'post' | 'account' | 'message';
     reportType:
-      | 'spam'
-      | 'violation'
-      | 'misleading'
-      | 'sexual'
-      | 'rude'
-      | 'other';
+      'spam' | 'violation' | 'misleading' | 'sexual' | 'rude' | 'other';
     reason?: string;
     reporterDid: string;
   }): Promise<ModerationReport> {

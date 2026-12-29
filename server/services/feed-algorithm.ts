@@ -11,9 +11,7 @@ export interface PostWithEngagement extends Post {
 }
 
 export type FeedAlgorithm =
-  | 'reverse-chronological'
-  | 'engagement'
-  | 'discovery';
+  'reverse-chronological' | 'engagement' | 'discovery';
 
 export class FeedAlgorithmService {
   async enrichPostsWithEngagement(

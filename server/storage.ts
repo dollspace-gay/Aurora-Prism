@@ -36,6 +36,7 @@ import {
   postViewerStates,
   threadContexts,
   genericRecords,
+  drafts,
   type User,
   type InsertUser,
   type Post,
@@ -108,12 +109,49 @@ import {
   type InsertThreadContext,
   type GenericRecord,
   type InsertGenericRecord,
+  type DraftRecord,
+  type InsertDraftRecord,
 } from '@shared/schema';
 import { db, type DbConnection } from './db';
 import { eq, desc, and, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
 import { encryptionService } from './services/encryption';
 import { sanitizeObject } from './utils/sanitize';
 import { cacheService } from './services/cache';
+
+export class CursorValidationError extends Error {
+  constructor(message = 'Malformed pagination cursor') {
+    super(message);
+    this.name = 'CursorValidationError';
+  }
+}
+
+export function parseIsoCursor(cursor?: string): Date | undefined {
+  if (cursor === undefined || cursor === '') {
+    return undefined;
+  }
+  const datePart = cursor.includes('::') ? cursor.split('::')[0] : cursor;
+  const parsed = Date.parse(datePart);
+  if (Number.isNaN(parsed)) {
+    throw new CursorValidationError(`Malformed cursor: ${cursor}`);
+  }
+  return new Date(parsed);
+}
+
+export function parseCompositeCursor(
+  cursor?: string
+): { date: Date; tieBreaker?: string } | undefined {
+  if (cursor === undefined || cursor === '') {
+    return undefined;
+  }
+  const idx = cursor.indexOf('::');
+  const dateStr = idx >= 0 ? cursor.slice(0, idx) : cursor;
+  const tieBreaker = idx >= 0 ? cursor.slice(idx + 2) : undefined;
+  const parsed = Date.parse(dateStr);
+  if (Number.isNaN(parsed)) {
+    throw new CursorValidationError(`Malformed cursor: ${cursor}`);
+  }
+  return { date: new Date(parsed), tieBreaker };
+}
 
 export interface IStorage {
   // User operations
@@ -211,6 +249,7 @@ export interface IStorage {
     createdAt: Date;
   }): Promise<Bookmark>;
   deleteBookmark(uri: string): Promise<void>;
+  deleteBookmarkByPost(userDid: string, postUri: string): Promise<boolean>;
   getBookmark(uri: string): Promise<Bookmark | undefined>;
   getBookmarks(
     userDid: string,
@@ -241,6 +280,7 @@ export interface IStorage {
   createGenericRecord(record: InsertGenericRecord): Promise<GenericRecord>;
   deleteGenericRecord(uri: string): Promise<void>;
   getGenericRecord(uri: string): Promise<GenericRecord | undefined>;
+  getGenericRecordsByUris(uris: string[]): Promise<GenericRecord[]>;
 
   // Activity subscription operations
   createActivitySubscription(
@@ -288,6 +328,7 @@ export interface IStorage {
   // Mute operations
   createMute(mute: InsertMute): Promise<Mute>;
   deleteMute(uri: string): Promise<void>;
+  deleteMuteByActors(muterDid: string, mutedDid: string): Promise<void>;
   getMutes(
     muterDid: string,
     limit?: number,
@@ -305,6 +346,7 @@ export interface IStorage {
   // List mute operations
   createListMute(listMute: InsertListMute): Promise<ListMute>;
   deleteListMute(uri: string): Promise<void>;
+  deleteListMuteByUri(muterDid: string, listUri: string): Promise<void>;
   getListMutes(
     muterDid: string,
     limit?: number,
@@ -707,6 +749,16 @@ export interface IStorage {
     postUri: string,
     data: Partial<InsertThreadContext>
   ): Promise<void>;
+
+  // Draft operations
+  createDraft(draft: InsertDraftRecord): Promise<DraftRecord>;
+  updateDraft(userDid: string, id: string, draft: unknown): Promise<void>;
+  deleteDraft(userDid: string, id: string): Promise<void>;
+  getDrafts(
+    userDid: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<{ drafts: DraftRecord[]; cursor?: string }>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -864,8 +916,9 @@ export class DatabaseStorage implements IStorage {
     }
 
     // Add cursor condition for pagination
-    if (cursor) {
-      conditions.push(sql`${users.createdAt} < ${new Date(cursor)}`);
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${users.createdAt} < ${cursorDate}`);
     }
 
     const query = db
@@ -1137,16 +1190,17 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<Post[]> {
     const conditions = [eq(posts.authorDid, authorDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${posts.createdAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${posts.createdAt} < ${cursorDate}`);
     }
 
     return await db
       .select()
       .from(posts)
       .where(and(...conditions))
-      .orderBy(desc(posts.createdAt))
+      .orderBy(desc(posts.createdAt), desc(posts.uri))
       .limit(limit);
   }
 
@@ -1170,15 +1224,20 @@ export class DatabaseStorage implements IStorage {
       const condition = and(
         eq(feedItems.type, 'post'),
         sql`${posts.embed} IS NOT NULL
-          AND ${posts.embed}->>'$type' IN ('app.bsky.embed.images', 'app.bsky.embed.external')`
+          AND ${posts.embed}->>'$type' IN ('app.bsky.embed.images', 'app.bsky.embed.video', 'app.bsky.embed.gallery', 'app.bsky.embed.external')`
       );
       if (condition) conditions.push(condition);
     } else if (feedType === 'posts_with_video') {
       const condition = and(
         eq(feedItems.type, 'post'),
         sql`${posts.embed} IS NOT NULL
-          AND ${posts.embed}->>'$type' = 'app.bsky.embed.recordWithMedia'
-          AND ${posts.embed}->'media'->>'$type' = 'app.bsky.embed.video'`
+          AND (
+            ${posts.embed}->>'$type' = 'app.bsky.embed.video'
+            OR (
+              ${posts.embed}->>'$type' = 'app.bsky.embed.recordWithMedia'
+              AND ${posts.embed}->'media'->>'$type' = 'app.bsky.embed.video'
+            )
+          )`
       );
       if (condition) conditions.push(condition);
     } else if (feedType === 'posts_and_author_threads') {
@@ -1190,8 +1249,15 @@ export class DatabaseStorage implements IStorage {
       if (condition) conditions.push(condition);
     }
 
-    if (cursor) {
-      conditions.push(sql`${feedItems.sortAt} < ${cursor}`);
+    const parsedCursor = parseCompositeCursor(cursor);
+    if (parsedCursor) {
+      if (parsedCursor.tieBreaker) {
+        conditions.push(
+          sql`(${feedItems.sortAt} < ${parsedCursor.date} OR (${feedItems.sortAt} = ${parsedCursor.date} AND ${feedItems.uri} < ${parsedCursor.tieBreaker}))`
+        );
+      } else {
+        conditions.push(sql`${feedItems.sortAt} < ${parsedCursor.date}`);
+      }
     }
 
     const feedItemsData = await db
@@ -1199,37 +1265,48 @@ export class DatabaseStorage implements IStorage {
       .from(feedItems)
       .leftJoin(posts, eq(posts.uri, feedItems.postUri))
       .where(and(...conditions))
-      .orderBy(desc(feedItems.sortAt))
-      .limit(limit)
+      .orderBy(desc(feedItems.sortAt), desc(feedItems.uri))
+      .limit(limit + 1)
       .execute();
 
-    // Filter out items where post doesn't exist (referenced posts not yet imported)
-    // Return the actual FeedItem records from the database
-    const items: FeedItem[] = feedItemsData
-      .filter((item) => item.posts !== null) // Only include items with existing posts
+    const hasMore = feedItemsData.length > limit;
+    const pageRows = hasMore ? feedItemsData.slice(0, limit) : feedItemsData;
+
+    const items: FeedItem[] = pageRows
+      .filter((item) => item.posts !== null)
       .map((item) => item.feed_items);
 
+    const lastRow = pageRows[pageRows.length - 1];
     const nextCursor =
-      feedItemsData.length > 0
-        ? feedItemsData[
-            feedItemsData.length - 1
-          ].feed_items.sortAt.toISOString()
+      hasMore && lastRow
+        ? `${lastRow.feed_items.sortAt.toISOString()}::${lastRow.feed_items.uri}`
         : undefined;
 
     return { items, cursor: nextCursor };
   }
 
   async createFeedItem(feedItem: InsertFeedItem): Promise<FeedItem> {
-    const [result] = await this.db
+    const [inserted] = await this.db
       .insert(feedItems)
       .values(feedItem)
+      .onConflictDoNothing()
       .returning();
 
-    // Update Redis counter for dashboard metrics
-    const { redisQueue } = await import('./services/redis-queue');
-    await redisQueue.incrementRecordCount('feed_items');
+    if (inserted) {
+      const { redisQueue } = await import('./services/redis-queue');
+      await redisQueue.incrementRecordCount('feed_items');
+      return inserted;
+    }
 
-    return result;
+    const [updated] = await this.db
+      .update(feedItems)
+      .set({
+        cid: feedItem.cid,
+        sortAt: feedItem.sortAt,
+      })
+      .where(eq(feedItems.uri, feedItem.uri))
+      .returning();
+    return updated;
   }
 
   async deleteFeedItem(uri: string): Promise<void> {
@@ -1264,18 +1341,23 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<Post[]> {
     const conditions = [
-      sql`${posts.embed}->>'$type' = 'app.bsky.embed.record' AND ${posts.embed}->'record'->>'uri' = ${postUri}`,
+      sql`(
+        (${posts.embed}->>'$type' = 'app.bsky.embed.record' AND ${posts.embed}->'record'->>'uri' = ${postUri})
+        OR
+        (${posts.embed}->>'$type' = 'app.bsky.embed.recordWithMedia' AND ${posts.embed}->'record'->'record'->>'uri' = ${postUri})
+      )`,
     ];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${posts.createdAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${posts.createdAt} < ${cursorDate}`);
     }
 
     return await db
       .select()
       .from(posts)
       .where(and(...conditions))
-      .orderBy(desc(posts.createdAt))
+      .orderBy(desc(posts.createdAt), desc(posts.uri))
       .limit(limit);
   }
 
@@ -1311,16 +1393,17 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ likes: Like[]; cursor?: string }> {
     const conditions = [eq(likes.postUri, postUri)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${likes.indexedAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${likes.indexedAt} < ${cursorDate}`);
     }
 
     const results = await db
       .select()
       .from(likes)
       .where(and(...conditions))
-      .orderBy(desc(likes.indexedAt))
+      .orderBy(desc(likes.indexedAt), desc(likes.uri))
       .limit(limit + 1);
 
     const hasMore = results.length > limit;
@@ -1338,9 +1421,10 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ likes: Like[]; cursor?: string }> {
     const conditions = [eq(likes.userDid, userDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${likes.createdAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${likes.createdAt} < ${cursorDate}`);
     }
 
     const results = await this.db
@@ -1420,9 +1504,10 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ reposts: Repost[]; cursor?: string }> {
     const conditions = [eq(reposts.postUri, postUri)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${reposts.indexedAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${reposts.indexedAt} < ${cursorDate}`);
     }
 
     const results = await db
@@ -1499,6 +1584,19 @@ export class DatabaseStorage implements IStorage {
     await this.db.delete(bookmarks).where(eq(bookmarks.uri, uri));
   }
 
+  async deleteBookmarkByPost(
+    userDid: string,
+    postUri: string
+  ): Promise<boolean> {
+    const deleted = await this.db
+      .delete(bookmarks)
+      .where(
+        and(eq(bookmarks.userDid, userDid), eq(bookmarks.postUri, postUri))
+      )
+      .returning({ uri: bookmarks.uri });
+    return deleted.length > 0;
+  }
+
   async getBookmark(uri: string): Promise<Bookmark | undefined> {
     const [row] = await this.db
       .select()
@@ -1514,8 +1612,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ bookmarks: Bookmark[]; cursor?: string }> {
     const conditions = [eq(bookmarks.userDid, userDid)];
-    if (cursor) {
-      conditions.push(sql`${bookmarks.indexedAt} < ${new Date(cursor)}`);
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${bookmarks.indexedAt} < ${cursorDate}`);
     }
     const results = await this.db
       .select()
@@ -1574,8 +1673,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ quotes: Quote[]; cursor?: string }> {
     const conditions = [eq(quotes.quotedUri, postUri)];
-    if (cursor) {
-      conditions.push(sql`${quotes.indexedAt} < ${new Date(cursor)}`);
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${quotes.indexedAt} < ${cursorDate}`);
     }
     const results = await this.db
       .select()
@@ -1623,7 +1723,15 @@ export class DatabaseStorage implements IStorage {
     const [row] = await this.db
       .insert(genericRecords)
       .values(record)
-      .onConflictDoNothing()
+      .onConflictDoUpdate({
+        target: genericRecords.uri,
+        set: {
+          cid: record.cid,
+          record: record.record,
+          createdAt: record.createdAt,
+          indexedAt: sql`NOW()`,
+        },
+      })
       .returning();
     return row as GenericRecord;
   }
@@ -1639,6 +1747,14 @@ export class DatabaseStorage implements IStorage {
       .where(eq(genericRecords.uri, uri))
       .limit(1);
     return row as GenericRecord | undefined;
+  }
+
+  async getGenericRecordsByUris(uris: string[]): Promise<GenericRecord[]> {
+    if (uris.length === 0) return [];
+    return await this.db
+      .select()
+      .from(genericRecords)
+      .where(inArray(genericRecords.uri, uris));
   }
 
   async getVerificationBySubject(
@@ -1687,10 +1803,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ subscriptions: ActivitySubscription[]; cursor?: string }> {
     const conditions = [eq(activitySubscriptions.subscriberDid, subscriberDid)];
-    if (cursor) {
-      conditions.push(
-        sql`${activitySubscriptions.indexedAt} < ${new Date(cursor)}`
-      );
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${activitySubscriptions.indexedAt} < ${cursorDate}`);
     }
     const results = await this.db
       .select()
@@ -1748,10 +1863,11 @@ export class DatabaseStorage implements IStorage {
     limit = 50,
     cursor?: string
   ): Promise<{ follows: Follow[]; cursor?: string }> {
-    const whereConditions = cursor
+    const cursorDate = parseIsoCursor(cursor);
+    const whereConditions = cursorDate
       ? and(
           eq(follows.followerDid, followerDid),
-          sql`${follows.indexedAt} < ${cursor}`
+          sql`${follows.indexedAt} < ${cursorDate}`
         )
       : eq(follows.followerDid, followerDid);
 
@@ -1777,10 +1893,11 @@ export class DatabaseStorage implements IStorage {
     limit = 50,
     cursor?: string
   ): Promise<{ followers: Follow[]; cursor?: string }> {
-    const whereConditions = cursor
+    const cursorDate = parseIsoCursor(cursor);
+    const whereConditions = cursorDate
       ? and(
           eq(follows.followingDid, followingDid),
-          sql`${follows.indexedAt} < ${cursor}`
+          sql`${follows.indexedAt} < ${cursorDate}`
         )
       : eq(follows.followingDid, followingDid);
 
@@ -1846,9 +1963,10 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ blocks: Block[]; cursor?: string }> {
     const conditions = [eq(blocks.blockerDid, blockerDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${blocks.indexedAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${blocks.indexedAt} < ${cursorDate}`);
     }
 
     const results = await db
@@ -1889,7 +2007,14 @@ export class DatabaseStorage implements IStorage {
     const [newMute] = await this.db
       .insert(mutes)
       .values(sanitized)
-      .onConflictDoNothing()
+      .onConflictDoUpdate({
+        target: [mutes.muterDid, mutes.mutedDid],
+        set: {
+          uri: sanitized.uri,
+          createdAt: sanitized.createdAt,
+          indexedAt: sql`NOW()`,
+        },
+      })
       .returning();
     return newMute;
   }
@@ -1898,15 +2023,22 @@ export class DatabaseStorage implements IStorage {
     await this.db.delete(mutes).where(eq(mutes.uri, uri));
   }
 
+  async deleteMuteByActors(muterDid: string, mutedDid: string): Promise<void> {
+    await this.db
+      .delete(mutes)
+      .where(and(eq(mutes.muterDid, muterDid), eq(mutes.mutedDid, mutedDid)));
+  }
+
   async getMutes(
     muterDid: string,
     limit = 100,
     cursor?: string
   ): Promise<{ mutes: Mute[]; cursor?: string }> {
     const conditions = [eq(mutes.muterDid, muterDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${mutes.indexedAt} < ${cursor}`);
+    if (cursorDate) {
+      conditions.push(sql`${mutes.indexedAt} < ${cursorDate}`);
     }
 
     const results = await db
@@ -1930,7 +2062,14 @@ export class DatabaseStorage implements IStorage {
     const [newListMute] = await this.db
       .insert(listMutes)
       .values(sanitized)
-      .onConflictDoNothing()
+      .onConflictDoUpdate({
+        target: [listMutes.muterDid, listMutes.listUri],
+        set: {
+          uri: sanitized.uri,
+          createdAt: sanitized.createdAt,
+          indexedAt: sql`NOW()`,
+        },
+      })
       .returning();
     return newListMute;
   }
@@ -1939,15 +2078,23 @@ export class DatabaseStorage implements IStorage {
     await this.db.delete(listMutes).where(eq(listMutes.uri, uri));
   }
 
+  async deleteListMuteByUri(muterDid: string, listUri: string): Promise<void> {
+    await this.db
+      .delete(listMutes)
+      .where(
+        and(eq(listMutes.muterDid, muterDid), eq(listMutes.listUri, listUri))
+      );
+  }
+
   async getListMutes(
     muterDid: string,
     limit = 100,
     cursor?: string
   ): Promise<{ mutes: ListMute[]; cursor?: string }> {
     const conditions = [eq(listMutes.muterDid, muterDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      const cursorDate = new Date(cursor);
+    if (cursorDate) {
       conditions.push(sql`${listMutes.createdAt} < ${cursorDate}`);
     }
 
@@ -2025,9 +2172,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ blocks: ListBlock[]; cursor?: string }> {
     const conditions = [eq(listBlocks.blockerDid, blockerDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      const cursorDate = new Date(cursor);
+    if (cursorDate) {
       conditions.push(sql`${listBlocks.createdAt} < ${cursorDate}`);
     }
 
@@ -2119,9 +2266,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ mutes: ThreadMute[]; cursor?: string }> {
     const conditions = [eq(threadMutes.muterDid, muterDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      const cursorDate = new Date(cursor);
+    if (cursorDate) {
       conditions.push(sql`${threadMutes.createdAt} < ${cursorDate}`);
     }
 
@@ -2315,8 +2462,9 @@ export class DatabaseStorage implements IStorage {
     // This scales properly and supports true cursor pagination
 
     // Use raw SQL with proper table aliasing for the self-join
-    const cursorCondition = cursor
-      ? sql`AND u.indexed_at < ${new Date(cursor)}`
+    const cursorDate = parseIsoCursor(cursor);
+    const cursorCondition = cursorDate
+      ? sql`AND u.indexed_at < ${cursorDate}`
       : sql``;
 
     // Run two queries: one for the total count, one for the paginated results
@@ -2328,7 +2476,7 @@ export class DatabaseStorage implements IStorage {
         INNER JOIN follows f2 ON u.did = f2.following_did AND f2.follower_did = ${viewerDid}
       `),
       this.db.execute(sql`
-        SELECT u.did, u.handle, u.display_name, u.avatar_url, u.banner_url, u.description, u.indexed_at, u.profile_record, u.created_at
+        SELECT u.did, u.handle, u.display_name, u.avatar_url, u.banner_url, u.description, u.indexed_at, u.profile_record, u.created_at, u.active, u.status
         FROM users u
         INNER JOIN follows f1 ON u.did = f1.follower_did AND f1.following_did = ${actorDid}
         INNER JOIN follows f2 ON u.did = f2.following_did AND f2.follower_did = ${viewerDid}
@@ -2353,6 +2501,8 @@ export class DatabaseStorage implements IStorage {
         description: row.description,
         profileRecord: row.profile_record,
         pinnedPost: row.pinned_post ?? null,
+        active: row.active ?? true,
+        status: row.status ?? null,
         searchVector: null,
         createdAt:
           row.created_at instanceof Date
@@ -2426,92 +2576,98 @@ export class DatabaseStorage implements IStorage {
     limit = 50,
     cursor?: string
   ): Promise<Post[]> {
-    // Get ALL follows (not paginated) for timeline generation
-    const allFollows = await this.db
-      .select()
-      .from(follows)
-      .where(eq(follows.followerDid, userDid));
+    const parsedCursor = parseCompositeCursor(cursor);
+
+    const [allFollows, blockedByData, blockingData, mutedData, mutedThreads] =
+      await Promise.all([
+        this.db.select().from(follows).where(eq(follows.followerDid, userDid)),
+        this.db
+          .select({ blockerDid: blocks.blockerDid })
+          .from(blocks)
+          .where(eq(blocks.blockedDid, userDid)),
+        this.db
+          .select({ blockedDid: blocks.blockedDid })
+          .from(blocks)
+          .where(eq(blocks.blockerDid, userDid)),
+        this.db
+          .select({ mutedDid: mutes.mutedDid })
+          .from(mutes)
+          .where(eq(mutes.muterDid, userDid)),
+        this.db
+          .select({ threadRootUri: threadMutes.threadRootUri })
+          .from(threadMutes)
+          .where(eq(threadMutes.muterDid, userDid)),
+      ]);
 
     const followingDids = allFollows.map((f) => f.followingDid);
+    const excludedAuthorDids = Array.from(
+      new Set([
+        ...blockedByData.map((b) => b.blockerDid),
+        ...blockingData.map((b) => b.blockedDid),
+        ...mutedData.map((m) => m.mutedDid),
+      ])
+    );
+    const mutedRootUris = mutedThreads.map((t) => t.threadRootUri);
 
-    // Get users who have blocked the viewer (nuclear block)
-    const blockedByData = await this.db
-      .select({ blockerDid: blocks.blockerDid })
-      .from(blocks)
-      .where(eq(blocks.blockedDid, userDid));
+    const conditions: SQL[] = [];
 
-    const blockedByDids = blockedByData.map((b) => b.blockerDid);
+    if (parsedCursor) {
+      if (parsedCursor.tieBreaker) {
+        conditions.push(
+          sql`(${posts.createdAt} < ${parsedCursor.date} OR (${posts.createdAt} = ${parsedCursor.date} AND ${posts.uri} < ${parsedCursor.tieBreaker}))`
+        );
+      } else {
+        conditions.push(sql`${posts.createdAt} < ${parsedCursor.date}`);
+      }
+    }
 
-    console.log(
-      `[STORAGE_DEBUG] getTimeline for ${userDid}: ${followingDids.length} follows, ${blockedByDids.length} blocked by`
+    if (excludedAuthorDids.length > 0) {
+      conditions.push(sql`NOT ${inArray(posts.authorDid, excludedAuthorDids)}`);
+    }
+
+    if (mutedRootUris.length > 0) {
+      conditions.push(
+        sql`NOT (${inArray(posts.uri, mutedRootUris)} OR (${posts.rootUri} IS NOT NULL AND ${inArray(posts.rootUri, mutedRootUris)}))`
+      );
+    }
+
+    // Filter out inactive/takendown accounts
+    conditions.push(
+      sql`NOT EXISTS (SELECT 1 FROM ${users} WHERE ${users.did} = ${posts.authorDid} AND ${users.active} = false)`
     );
 
     if (followingDids.length === 0) {
-      // If user has no follows, show all posts (for new users)
-      console.log(`[STORAGE_DEBUG] No follows, showing all posts`);
-      const conditions = [];
-      if (cursor) {
-        conditions.push(sql`${posts.createdAt} < ${cursor}`);
-      }
-
-      // Filter out posts from users who have blocked the viewer
-      if (blockedByDids.length > 0) {
-        conditions.push(sql`NOT ${inArray(posts.authorDid, blockedByDids)}`);
-      }
-
-      const allPosts = await db
+      // If user has no follows, show own + local discovery posts
+      return await db
         .select()
         .from(posts)
         .where(conditions.length > 0 ? and(...conditions) : undefined)
-        .orderBy(desc(posts.createdAt))
+        .orderBy(desc(posts.createdAt), desc(posts.uri))
         .limit(limit);
-
-      console.log(
-        `[STORAGE_DEBUG] Retrieved ${allPosts.length} posts from all users (blocked by filter applied)`
-      );
-      return allPosts;
     }
 
-    // AT Protocol compliant timeline: include posts from followed users
-    // and reposts by followed users
-    console.log(
-      `[STORAGE_DEBUG] Following DIDs: ${followingDids.slice(0, 5).join(', ')}${followingDids.length > 5 ? '...' : ''}`
-    );
+    // AT Protocol compliant timeline: include viewer's own posts, followed users' posts,
+    // and reposts by the viewer or followed users.
+    const timelineAuthorDids = Array.from(new Set([userDid, ...followingDids]));
 
-    const conditions = [
+    conditions.push(
       sql`(
-        -- Original posts from followed users
-        ${inArray(posts.authorDid, followingDids)}
+        ${inArray(posts.authorDid, timelineAuthorDids)}
         OR
-        -- Reposts by followed users
         EXISTS (
           SELECT 1 FROM ${reposts}
-          WHERE ${inArray(reposts.userDid, followingDids)}
+          WHERE ${inArray(reposts.userDid, timelineAuthorDids)}
           AND ${reposts.postUri} = ${posts.uri}
         )
-      )`,
-    ];
+      )`
+    );
 
-    // Filter out posts from users who have blocked the viewer (nuclear block)
-    if (blockedByDids.length > 0) {
-      conditions.push(sql`NOT ${inArray(posts.authorDid, blockedByDids)}`);
-    }
-
-    if (cursor) {
-      conditions.push(sql`${posts.createdAt} < ${cursor}`);
-    }
-
-    const timelinePosts = await db
+    return await db
       .select()
       .from(posts)
       .where(and(...conditions))
-      .orderBy(desc(posts.createdAt))
+      .orderBy(desc(posts.createdAt), desc(posts.uri))
       .limit(limit);
-
-    console.log(
-      `[STORAGE_DEBUG] Retrieved ${timelinePosts.length} posts from followed users and reposts (blocked by filter applied)`
-    );
-    return timelinePosts;
   }
 
   async createSession(session: InsertSession): Promise<Session> {
@@ -2900,17 +3056,54 @@ export class DatabaseStorage implements IStorage {
     subjects?: string[];
     values?: string[];
     limit?: number;
+    cursor?: string;
   }): Promise<Label[]> {
-    const conditions = [];
+    const conditions: SQL[] = [];
 
     if (params.sources && params.sources.length > 0) {
       conditions.push(inArray(labels.src, params.sources));
     }
     if (params.subjects && params.subjects.length > 0) {
-      conditions.push(inArray(labels.subject, params.subjects));
+      const exactSubjects: string[] = [];
+      const prefixConditions: SQL[] = [];
+
+      for (const pattern of params.subjects) {
+        const starIdx = pattern.indexOf('*');
+        if (starIdx === -1) {
+          exactSubjects.push(pattern);
+        } else if (starIdx === pattern.length - 1) {
+          const prefix = pattern.slice(0, -1).replace(/[%_\\]/g, '\\$&');
+          prefixConditions.push(
+            sql`${labels.subject} LIKE ${prefix + '%'} ESCAPE '\\'`
+          );
+        } else {
+          throw new CursorValidationError(
+            'Only trailing prefix wildcards (*) are supported in uriPatterns'
+          );
+        }
+      }
+
+      const subjectClauses: SQL[] = [];
+      if (exactSubjects.length > 0) {
+        subjectClauses.push(inArray(labels.subject, exactSubjects));
+      }
+      subjectClauses.push(...prefixConditions);
+      if (subjectClauses.length === 1) {
+        conditions.push(subjectClauses[0]);
+      } else if (subjectClauses.length > 1) {
+        const combined = or(...subjectClauses);
+        if (combined) conditions.push(combined);
+      }
     }
     if (params.values && params.values.length > 0) {
       conditions.push(inArray(labels.val, params.values));
+    }
+
+    if (params.cursor) {
+      const cursorDate = parseIsoCursor(params.cursor);
+      if (cursorDate) {
+        conditions.push(sql`${labels.createdAt} < ${cursorDate}`);
+      }
     }
 
     let query = this.db.select().from(labels);
@@ -2920,7 +3113,7 @@ export class DatabaseStorage implements IStorage {
       query = query.where(and(...conditions)) as any;
     }
 
-    query = query.orderBy(desc(labels.createdAt)) as any;
+    query = query.orderBy(desc(labels.createdAt), desc(labels.uri)) as any;
 
     if (params.limit) {
       query = query.limit(params.limit) as any;
@@ -3165,9 +3358,10 @@ export class DatabaseStorage implements IStorage {
     seenAt?: Date
   ): Promise<Notification[]> {
     const conditions = [eq(notifications.recipientDid, recipientDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${notifications.indexedAt} < ${new Date(cursor)}`);
+    if (cursorDate) {
+      conditions.push(sql`${notifications.indexedAt} < ${cursorDate}`);
     }
 
     // Filter by seenAt if provided (only return notifications before this time)
@@ -3216,7 +3410,22 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createList(list: InsertList): Promise<List> {
-    const [newList] = await this.db.insert(lists).values(list).returning();
+    const [newList] = await this.db
+      .insert(lists)
+      .values(list)
+      .onConflictDoUpdate({
+        target: lists.uri,
+        set: {
+          cid: list.cid,
+          name: list.name,
+          purpose: list.purpose,
+          description: list.description,
+          avatarUrl: list.avatarUrl,
+          createdAt: list.createdAt,
+          indexedAt: sql`NOW()`,
+        },
+      })
+      .returning();
     return newList;
   }
 
@@ -3245,9 +3454,10 @@ export class DatabaseStorage implements IStorage {
     purposes?: string[]
   ): Promise<{ lists: List[]; cursor?: string }> {
     const conditions = [eq(lists.creatorDid, creatorDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${lists.indexedAt} < ${new Date(cursor)}`);
+    if (cursorDate) {
+      conditions.push(sql`${lists.indexedAt} < ${cursorDate}`);
     }
 
     if (purposes && purposes.length > 0) {
@@ -3301,9 +3511,10 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ items: ListItem[]; cursor?: string }> {
     const conditions = [eq(listItems.listUri, listUri)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${listItems.indexedAt} < ${new Date(cursor)}`);
+    if (cursorDate) {
+      conditions.push(sql`${listItems.indexedAt} < ${cursorDate}`);
     }
 
     const items = await this.db
@@ -3345,9 +3556,10 @@ export class DatabaseStorage implements IStorage {
     }
 
     const conditions = [inArray(posts.authorDid, memberDids)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${posts.createdAt} < ${new Date(cursor)}`);
+    if (cursorDate) {
+      conditions.push(sql`${posts.createdAt} < ${cursorDate}`);
     }
 
     // Fetch limit + 1 to determine if more results exist
@@ -3422,9 +3634,10 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ generators: FeedGenerator[]; cursor?: string }> {
     const conditions = [eq(feedGenerators.creatorDid, actorDid)];
+    const cursorDate = parseIsoCursor(cursor);
 
-    if (cursor) {
-      conditions.push(sql`${feedGenerators.indexedAt} < ${new Date(cursor)}`);
+    if (cursorDate) {
+      conditions.push(sql`${feedGenerators.indexedAt} < ${cursorDate}`);
     }
 
     const generators = await this.db
@@ -3451,8 +3664,13 @@ export class DatabaseStorage implements IStorage {
 
     if (cursor) {
       const [likeCount, indexedAt] = cursor.split('::');
+      const parsedCount = parseInt(likeCount, 10);
+      const parsedDate = indexedAt ? parseIsoCursor(indexedAt) : undefined;
+      if (Number.isNaN(parsedCount) || !parsedDate) {
+        throw new CursorValidationError(`Malformed cursor: ${cursor}`);
+      }
       conditions.push(
-        sql`(${feedGenerators.likeCount}, ${feedGenerators.indexedAt}) < (${parseInt(likeCount)}, ${new Date(indexedAt)})`
+        sql`(${feedGenerators.likeCount}, ${feedGenerators.indexedAt}) < (${parsedCount}, ${parsedDate})`
       );
     }
 
@@ -3488,8 +3706,13 @@ export class DatabaseStorage implements IStorage {
     // Use composite cursor matching the ordering: likeCount DESC, indexedAt DESC
     if (cursor) {
       const [likeCount, indexedAt] = cursor.split('::');
+      const parsedCount = parseInt(likeCount, 10);
+      const parsedDate = indexedAt ? parseIsoCursor(indexedAt) : undefined;
+      if (Number.isNaN(parsedCount) || !parsedDate) {
+        throw new CursorValidationError(`Malformed cursor: ${cursor}`);
+      }
       conditions.push(
-        sql`(${feedGenerators.likeCount}, ${feedGenerators.indexedAt}) < (${parseInt(likeCount)}, ${new Date(indexedAt)})`
+        sql`(${feedGenerators.likeCount}, ${feedGenerators.indexedAt}) < (${parsedCount}, ${parsedDate})`
       );
     }
 
@@ -3567,8 +3790,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ starterPacks: StarterPack[]; cursor?: string }> {
     const conditions: SQL[] = [];
-    if (cursor) {
-      conditions.push(sql`${starterPacks.indexedAt} < ${new Date(cursor)}`);
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${starterPacks.indexedAt} < ${cursorDate}`);
     }
     const results = await this.db
       .select()
@@ -3591,8 +3815,9 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ starterPacks: StarterPack[]; cursor?: string }> {
     const conditions: SQL[] = [eq(starterPacks.creatorDid, creatorDid)];
-    if (cursor) {
-      conditions.push(sql`${starterPacks.indexedAt} < ${new Date(cursor)}`);
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${starterPacks.indexedAt} < ${cursorDate}`);
     }
     const results = await this.db
       .select()
@@ -3614,10 +3839,11 @@ export class DatabaseStorage implements IStorage {
     cursor?: string
   ): Promise<{ starterPacks: StarterPack[]; cursor?: string }> {
     const conditions: SQL[] = [
-      sql`${starterPacks.name} ILIKE ${'%' + q + '%'}`,
+      sql`(${starterPacks.name} ILIKE ${'%' + q + '%'} OR COALESCE(${starterPacks.description}, '') ILIKE ${'%' + q + '%'})`,
     ];
-    if (cursor) {
-      conditions.push(sql`${starterPacks.indexedAt} < ${new Date(cursor)}`);
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${starterPacks.indexedAt} < ${cursorDate}`);
     }
     const results = await this.db
       .select()
@@ -4165,30 +4391,37 @@ export class DatabaseStorage implements IStorage {
       | 'quoteCount',
     delta: number
   ): Promise<void> {
-    // First, ensure the aggregation record exists
-    const existing = await this.getPostAggregation(postUri);
-    if (!existing) {
-      await this.createPostAggregation({
-        postUri,
-        likeCount: 0,
-        repostCount: 0,
-        replyCount: 0,
-        bookmarkCount: 0,
-        quoteCount: 0,
-      });
-    }
-
-    // Update the specific field
-    const updateData: Partial<InsertPostAggregation> = {};
-    updateData[field] = (existing?.[field] || 0) + delta;
+    const initialVal = Math.max(delta, 0);
+    const colMap = {
+      likeCount: postAggregations.likeCount,
+      repostCount: postAggregations.repostCount,
+      replyCount: postAggregations.replyCount,
+      bookmarkCount: postAggregations.bookmarkCount,
+      quoteCount: postAggregations.quoteCount,
+    } as const;
+    const col = colMap[field];
 
     await this.db
-      .update(postAggregations)
-      .set(updateData)
-      .where(eq(postAggregations.postUri, postUri));
+      .insert(postAggregations)
+      .values({
+        postUri,
+        likeCount: field === 'likeCount' ? initialVal : 0,
+        repostCount: field === 'repostCount' ? initialVal : 0,
+        replyCount: field === 'replyCount' ? initialVal : 0,
+        bookmarkCount: field === 'bookmarkCount' ? initialVal : 0,
+        quoteCount: field === 'quoteCount' ? initialVal : 0,
+      })
+      .onConflictDoUpdate({
+        target: postAggregations.postUri,
+        set: {
+          [field]: sql`GREATEST(${col} + ${delta}, 0)`,
+          updatedAt: sql`NOW()`,
+        },
+      });
 
-    // Invalidate cache
     await cacheService.invalidatePostAggregation(postUri);
+    const { optimizedHydrator } = await import('./services/hydration/index');
+    await optimizedHydrator.invalidatePost(postUri);
   }
 
   async updatePostAggregation(
@@ -4360,6 +4593,67 @@ export class DatabaseStorage implements IStorage {
       .update(threadContexts)
       .set(data)
       .where(eq(threadContexts.postUri, postUri));
+  }
+
+  // Draft operations (app.bsky.draft.*)
+  async createDraft(draft: InsertDraftRecord): Promise<DraftRecord> {
+    const [created] = await this.db
+      .insert(drafts)
+      .values(draft)
+      .onConflictDoUpdate({
+        target: [drafts.userDid, drafts.id],
+        set: {
+          draft: draft.draft,
+          updatedAt: sql`NOW()`,
+        },
+      })
+      .returning();
+    return created;
+  }
+
+  async updateDraft(
+    userDid: string,
+    id: string,
+    draftData: unknown
+  ): Promise<void> {
+    await this.db
+      .update(drafts)
+      .set({
+        draft: draftData,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(drafts.userDid, userDid), eq(drafts.id, id)));
+  }
+
+  async deleteDraft(userDid: string, id: string): Promise<void> {
+    await this.db
+      .delete(drafts)
+      .where(and(eq(drafts.userDid, userDid), eq(drafts.id, id)));
+  }
+
+  async getDrafts(
+    userDid: string,
+    limit = 50,
+    cursor?: string
+  ): Promise<{ drafts: DraftRecord[]; cursor?: string }> {
+    const conditions: SQL[] = [eq(drafts.userDid, userDid)];
+    const cursorDate = parseIsoCursor(cursor);
+    if (cursorDate) {
+      conditions.push(sql`${drafts.updatedAt} < ${cursorDate}`);
+    }
+    const rows = await this.db
+      .select()
+      .from(drafts)
+      .where(and(...conditions))
+      .orderBy(desc(drafts.updatedAt), desc(drafts.id))
+      .limit(limit + 1);
+    const hasMore = rows.length > limit;
+    const items = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor =
+      hasMore && items.length > 0
+        ? items[items.length - 1].updatedAt.toISOString()
+        : undefined;
+    return { drafts: items, cursor: nextCursor };
   }
 }
 

@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express, { type Request, Response, NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
+import qs from 'qs';
 import { registerRoutes } from './routes';
 import { setupVite, serveStatic, log } from './vite';
 import { logCollector } from './services/log-collector';
@@ -16,8 +17,9 @@ app.disable('x-powered-by');
 // Trust proxy for proper IP detection behind reverse proxies (Replit, Cloudflare, etc.)
 app.set('trust proxy', 1);
 
-// Use 'extended' query parser to handle array parameters from clients
-app.set('query parser', 'extended');
+// Custom query parser with arrayLimit >= 200 so ATProto XRPC array params (up to 25-100 items)
+// are never coerced by qs's default arrayLimit=20 into plain numeric-keyed objects.
+app.set('query parser', (str: string) => qs.parse(str, { arrayLimit: 200 }));
 
 declare module 'http' {
   interface IncomingMessage {

@@ -210,15 +210,23 @@ export interface FeedGeneratorRecord {
 
 // Thread gate for controlling who can reply
 export interface ThreadGateRecord {
-  uri: string;
-  cid: string;
+  uri?: string;
+  cid?: string;
   postUri: string;
-  authorDid: string;
-  allowRules: ThreadGateRule[];
-  createdAt: string;
+  authorDid?: string;
+  ownerDid?: string;
+  allowMentions?: boolean;
+  allowFollowing?: boolean;
+  allowFollowers?: boolean;
+  allowListMembers?: boolean;
+  allowListUris?: string[];
+  hiddenReplies?: string[];
+  allowRules?: ThreadGateRule[];
+  createdAt: string | Date;
+  updatedAt?: string | Date;
 }
 
 export interface ThreadGateRule {
-  type: 'mentionRule' | 'followingRule' | 'listRule';
+  type: 'mentionRule' | 'followingRule' | 'followerRule' | 'listRule';
   listUri?: string; // For listRule
 }

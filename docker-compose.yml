@@ -110,6 +110,8 @@ services:
       - BACKFILL_DB_POOL_SIZE=${BACKFILL_DB_POOL_SIZE:-2}
       # Worker ID (backfill only runs on worker 0)
       - WORKER_ID=0
+      # Prevent duplicate live firehose connection when python-firehose is running
+      - LIVE_FIREHOSE_ENABLED=${BACKFILL_LIVE_FIREHOSE_ENABLED:-false}
     depends_on:
       db:
         condition: service_healthy
@@ -167,7 +169,7 @@ services:
       - DATABASE_URL=postgresql://postgres:password@db:5432/atproto
       - REDIS_URL=redis://redis:6379
       - RELAY_URL=wss://bsky.network
-      - SESSION_SECRET=${SESSION_SECRET:-change-this-to-a-random-secret-in-production}
+      - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET in .env to 32+ high-entropy random chars (openssl rand -base64 32)}
       - APPVIEW_DID=${APPVIEW_DID:-did:web:appview.dollspace.gay}
       # TypeScript backfill is PERMANENTLY DISABLED - use Python backfill instead
       # See python-firehose/backfill_service.py

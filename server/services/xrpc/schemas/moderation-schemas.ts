@@ -11,7 +11,9 @@ export const getMutesSchema = z.object({
 });
 
 export const muteActorSchema = z.object({
-  actor: z.string(),
+  actor: z.string().min(1),
+  onlyReposts: z.boolean().optional(),
+  onlyQuoteposts: z.boolean().optional(),
 });
 
 export const getBlocksSchema = z.object({
@@ -30,46 +32,42 @@ export const getListBlocksSchema = z.object({
 });
 
 export const muteActorListSchema = z.object({
-  list: z.string(),
+  list: z.string().regex(/^at:\/\//, 'Must be a valid AT-URI'),
 });
 
 export const unmuteActorListSchema = z.object({
-  list: z.string(),
+  list: z.string().regex(/^at:\/\//, 'Must be a valid AT-URI'),
 });
 
 export const muteThreadSchema = z.object({
-  root: z.string().regex(/^at:\/\//, 'Must be a valid AT-URI'), // URI of the thread root post
+  root: z.string().regex(/^at:\/\//, 'Must be a valid AT-URI'),
 });
 
 export const queryLabelsSchema = z.object({
   uriPatterns: z
     .union([z.string(), z.array(z.string())])
-    .transform((val) => (typeof val === 'string' ? [val] : val))
-    .optional(),
+    .transform((val) => (typeof val === 'string' ? [val] : val)),
   sources: z
     .union([z.string(), z.array(z.string())])
     .transform((val) => (typeof val === 'string' ? [val] : val))
     .optional(),
   limit: z.coerce.number().min(1).max(250).default(50),
-  cursor: z.coerce.number().optional(),
+  cursor: z.string().optional(),
 });
 
 export const createReportSchema = z.object({
-  reasonType: z
-    .string()
-    .transform((val) => {
-      // Strip AT Protocol prefix if present (e.g., "com.atproto.moderation.defs#reasonSpam" -> "spam")
-      const match = val.match(/^com\.atproto\.moderation\.defs#reason(.+)$/);
-      return match ? match[1].toLowerCase() : val;
-    })
-    .pipe(
-      z.enum(['spam', 'violation', 'misleading', 'sexual', 'rude', 'other'])
-    ),
-  reason: z.string().optional(),
+  reasonType: z.string().min(1),
+  reason: z.string().max(20000).optional(),
   subject: z.object({
     $type: z.string(),
     uri: z.string().optional(),
     did: z.string().optional(),
     cid: z.string().optional(),
   }),
+  modTool: z
+    .object({
+      name: z.string(),
+      meta: z.unknown().optional(),
+    })
+    .optional(),
 });

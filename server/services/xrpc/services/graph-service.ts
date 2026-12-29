@@ -16,6 +16,18 @@ import {
 } from '../schemas';
 import { getProfiles } from '../utils/profile-builder';
 
+function sanitizeHandle(handle?: string | null): string {
+  if (
+    !handle ||
+    typeof handle !== 'string' ||
+    handle.trim() === '' ||
+    handle.startsWith('did:')
+  ) {
+    return 'handle.invalid';
+  }
+  return handle;
+}
+
 /**
  * Get relationships between an actor and other actors
  * GET /xrpc/app.bsky.graph.getRelationships
@@ -95,9 +107,9 @@ export async function getKnownFollowers(
       subject: subject || {
         $type: 'app.bsky.actor.defs#profileView',
         did: actorDid,
-        handle: actorDid,
+        handle: 'handle.invalid',
       },
-      cursor,
+      ...(cursor ? { cursor } : {}),
       followers: followerProfiles,
     });
   } catch (error) {
@@ -126,37 +138,33 @@ export async function getFollows(req: Request, res: Response): Promise<void> {
       ? await storage.getRelationships(viewerDid, followDids)
       : new Map();
 
-    // Get the actor's handle for the subject
     const actor = await storage.getUser(actorDid);
+    const actorHandle = sanitizeHandle(actor?.handle);
 
     res.json({
       subject: {
         $type: 'app.bsky.actor.defs#profileView',
         did: actorDid,
-        handle: actor?.handle || actorDid,
-        displayName: actor?.displayName || actor?.handle || actorDid,
+        handle: actorHandle,
+        displayName: actor?.displayName || actorHandle,
         ...maybeAvatar(actor?.avatarUrl, actor?.did ?? actorDid, req),
-        indexedAt: actor?.indexedAt?.toISOString(),
+        ...(actor?.indexedAt
+          ? { indexedAt: actor.indexedAt.toISOString() }
+          : {}),
         viewer: {
           muted: false,
           blockedBy: false,
-          blocking: undefined,
-          following: undefined,
-          followedBy: undefined,
         },
       },
       follows: followsList.map((f) => {
         const user = userMap.get(f.followingDid);
 
-        // If user profile not found, create minimal profile with DID
-        // This ensures follows always show up even if profile fetch is pending
         if (!user) {
           return {
             $type: 'app.bsky.actor.defs#profileView',
             did: f.followingDid,
-            handle: f.followingDid, // Use DID as fallback handle
-            displayName: f.followingDid,
-            indexedAt: f.indexedAt?.toISOString(),
+            handle: 'handle.invalid',
+            ...(f.indexedAt ? { indexedAt: f.indexedAt.toISOString() } : {}),
             viewer: {
               muted: false,
               blockedBy: false,
@@ -164,6 +172,7 @@ export async function getFollows(req: Request, res: Response): Promise<void> {
           };
         }
 
+        const uHandle = sanitizeHandle(user.handle);
         const viewerState = viewerDid
           ? relationships.get(f.followingDid)
           : null;
@@ -184,14 +193,16 @@ export async function getFollows(req: Request, res: Response): Promise<void> {
         return {
           $type: 'app.bsky.actor.defs#profileView',
           did: user.did,
-          handle: user.handle,
-          displayName: user.displayName || user.handle,
+          handle: uHandle,
+          displayName: user.displayName || uHandle,
           ...maybeAvatar(user.avatarUrl, user.did, req),
-          indexedAt: user.indexedAt?.toISOString(),
+          ...(user.indexedAt
+            ? { indexedAt: user.indexedAt.toISOString() }
+            : {}),
           viewer,
         };
       }),
-      cursor: nextCursor,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
     });
   } catch (error) {
     handleError(res, error, 'getFollows');
@@ -219,37 +230,33 @@ export async function getFollowers(req: Request, res: Response): Promise<void> {
       ? await storage.getRelationships(viewerDid, followerDids)
       : new Map();
 
-    // Get the actor's handle for the subject
     const actor = await storage.getUser(actorDid);
+    const actorHandle = sanitizeHandle(actor?.handle);
 
     res.json({
       subject: {
         $type: 'app.bsky.actor.defs#profileView',
         did: actorDid,
-        handle: actor?.handle || actorDid,
-        displayName: actor?.displayName || actor?.handle || actorDid,
+        handle: actorHandle,
+        displayName: actor?.displayName || actorHandle,
         ...maybeAvatar(actor?.avatarUrl, actor?.did ?? actorDid, req),
-        indexedAt: actor?.indexedAt?.toISOString(),
+        ...(actor?.indexedAt
+          ? { indexedAt: actor.indexedAt.toISOString() }
+          : {}),
         viewer: {
           muted: false,
           blockedBy: false,
-          blocking: undefined,
-          following: undefined,
-          followedBy: undefined,
         },
       },
       followers: followersList.map((f) => {
         const user = userMap.get(f.followerDid);
 
-        // If user profile not found, create minimal profile with DID
-        // This ensures followers always show up even if profile fetch is pending
         if (!user) {
           return {
             $type: 'app.bsky.actor.defs#profileView',
             did: f.followerDid,
-            handle: f.followerDid, // Use DID as fallback handle
-            displayName: f.followerDid,
-            indexedAt: f.indexedAt?.toISOString(),
+            handle: 'handle.invalid',
+            ...(f.indexedAt ? { indexedAt: f.indexedAt.toISOString() } : {}),
             viewer: {
               muted: false,
               blockedBy: false,
@@ -257,6 +264,7 @@ export async function getFollowers(req: Request, res: Response): Promise<void> {
           };
         }
 
+        const uHandle = sanitizeHandle(user.handle);
         const viewerState = viewerDid ? relationships.get(f.followerDid) : null;
         const viewer: {
           muted: boolean;
@@ -275,14 +283,16 @@ export async function getFollowers(req: Request, res: Response): Promise<void> {
         return {
           $type: 'app.bsky.actor.defs#profileView',
           did: user.did,
-          handle: user.handle,
-          displayName: user.displayName || user.handle,
+          handle: uHandle,
+          displayName: user.displayName || uHandle,
           ...maybeAvatar(user.avatarUrl, user.did, req),
-          indexedAt: user.indexedAt?.toISOString(),
+          ...(user.indexedAt
+            ? { indexedAt: user.indexedAt.toISOString() }
+            : {}),
           viewer,
         };
       }),
-      cursor: nextCursor,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
     });
   } catch (error) {
     handleError(res, error, 'getFollowers');

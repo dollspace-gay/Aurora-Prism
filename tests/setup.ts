@@ -3,7 +3,7 @@ import { afterEach, vi } from 'vitest';
 
 // Set environment variables needed by modules that check them at import time
 if (!process.env.SESSION_SECRET) {
-  process.env.SESSION_SECRET = 'test-secret-key-for-testing-1234567890abcdef';
+  process.env.SESSION_SECRET = '9X2kP7mQ4vL8nR1zW5yB3cF6hJ0tD8uA4gE2wK9pM3xZ';
 }
 
 // Cleanup after each test

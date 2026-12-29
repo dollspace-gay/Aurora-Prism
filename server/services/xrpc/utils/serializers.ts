@@ -93,10 +93,7 @@ export function transformBlobToCdnUrl(
   blobCid: string,
   userDid: string,
   format:
-    | 'avatar'
-    | 'banner'
-    | 'feed_thumbnail'
-    | 'feed_fullsize' = 'feed_fullsize',
+    'avatar' | 'banner' | 'feed_thumbnail' | 'feed_fullsize' = 'feed_fullsize',
   req?: Request
 ): string | undefined {
   // Check for falsy values, empty strings, and the literal string "undefined" or "null"
@@ -136,10 +133,7 @@ export function directCidToCdnUrl(
   cid: string,
   userDid: string,
   format:
-    | 'avatar'
-    | 'banner'
-    | 'feed_thumbnail'
-    | 'feed_fullsize' = 'feed_fullsize',
+    'avatar' | 'banner' | 'feed_thumbnail' | 'feed_fullsize' = 'feed_fullsize',
   req?: Request
 ): string | undefined {
   return transformBlobToCdnUrl(cid, userDid, format, req);
@@ -217,6 +211,21 @@ export function transformEmbedUrls(embed: unknown, req?: Request): unknown {
     transformed.thumbnail?.startsWith('/')
   ) {
     transformed.thumbnail = `${baseUrl}${transformed.thumbnail}`;
+  } else if (
+    transformed.$type === 'app.bsky.embed.gallery#view' &&
+    Array.isArray(transformed.items)
+  ) {
+    transformed.items = transformed.items.map(
+      (item: { thumbnail?: string; fullsize?: string }) => ({
+        ...item,
+        thumbnail: item.thumbnail?.startsWith('/')
+          ? `${baseUrl}${item.thumbnail}`
+          : item.thumbnail,
+        fullsize: item.fullsize?.startsWith('/')
+          ? `${baseUrl}${item.fullsize}`
+          : item.fullsize,
+      })
+    );
   }
 
   return transformed;
@@ -336,6 +345,12 @@ export async function serializePosts(
 
   const authorDids = Array.from(new Set(posts.map((p) => p.authorDid)));
   const postUris = posts.map((p) => p.uri);
+  const acceptedSources = (
+    req as (Request & { acceptedLabelerDids?: Set<string> }) | undefined
+  )?.acceptedLabelerDids;
+
+  const { EmbedResolver } = await import('../../hydration/embed-resolver');
+  const embedResolver = new EmbedResolver();
 
   const [
     authors,
@@ -348,19 +363,21 @@ export async function serializePosts(
     listMutes,
     listBlocks,
     _threadContexts,
+    resolvedEmbeds,
   ] = await Promise.all([
     storage.getUsers(authorDids),
     viewerDid ? storage.getLikeUris(viewerDid, postUris) : new Map(),
     viewerDid ? storage.getRepostUris(viewerDid, postUris) : new Map(),
     storage.getPostAggregations(postUris),
     viewerDid ? storage.getPostViewerStates(postUris, viewerDid) : new Map(),
-    labelService.getActiveLabelsForSubjects(postUris),
-    labelService.getActiveLabelsForSubjects(authorDids),
+    labelService.getActiveLabelsForSubjects(postUris, acceptedSources),
+    labelService.getActiveLabelsForSubjects(authorDids, acceptedSources),
     viewerDid ? storage.getListMutesForUsers(viewerDid, authorDids) : new Map(),
     viewerDid
       ? storage.getListBlocksForUsers(viewerDid, authorDids)
       : new Map(),
     storage.getThreadContexts(postUris),
+    embedResolver.resolveEmbeds(postUris),
   ]);
 
   // Check for missing authors (posts exist but authors don't)
@@ -506,8 +523,7 @@ export async function serializePosts(
           if (embed.$type === 'app.bsky.embed.images') {
             // Handle image embeds
             const images = embed.images as
-              | Array<{ image: { ref: { $link: string } } }>
-              | undefined;
+              Array<{ image: { ref: { $link: string } } }> | undefined;
             transformedEmbed.images = images?.map((img) => ({
               ...img,
               image: {
@@ -620,20 +636,27 @@ export async function serializePosts(
               listBlocks,
               listData
             ),
-            labels: authorLabels.get(post.authorDid) || [],
+            labels: (authorLabels.get(post.authorDid) || []).map((l) =>
+              labelService.formatLabelView(l)
+            ),
             createdAt: author?.createdAt?.toISOString(),
-            verification: undefined, // TODO: Implement verification state when verification functionality is added
-            status: undefined, // TODO: Implement status view
+            verification: undefined,
+            status: undefined,
           };
         })(),
         record,
+        ...(resolvedEmbeds.get(post.uri)
+          ? { embed: transformEmbedUrls(resolvedEmbeds.get(post.uri), req) }
+          : {}),
         replyCount: aggregation?.replyCount || 0,
         repostCount: aggregation?.repostCount || 0,
         likeCount: aggregation?.likeCount || 0,
         bookmarkCount: aggregation?.bookmarkCount || 0,
         quoteCount: aggregation?.quoteCount || 0,
         indexedAt: post.indexedAt.toISOString(),
-        labels: labels.get(post.uri) || [],
+        labels: (labels.get(post.uri) || []).map((l) =>
+          labelService.formatLabelView(l)
+        ),
         viewer: viewerState
           ? {
               $type: 'app.bsky.feed.defs#viewerState',
@@ -701,8 +724,19 @@ export async function serializePostsEnhanced(
     const aggregation = state.aggregations.get(postObj.uri);
     const viewerState = state.viewerStates.get(postObj.uri);
     const actorViewerState = state.actorViewerStates.get(postObj.authorDid);
-    const labels = state.labels.get(postObj.uri) || [];
-    const authorLabels = state.labels.get(postObj.authorDid) || [];
+    const acceptedSources = (
+      req as (Request & { acceptedLabelerDids?: Set<string> }) | undefined
+    )?.acceptedLabelerDids;
+    const rawPostLabels = state.labels.get(postObj.uri) || [];
+    const rawAuthorLabels = state.labels.get(postObj.authorDid) || [];
+    const labels =
+      acceptedSources && acceptedSources.size > 0
+        ? rawPostLabels.filter((l) => acceptedSources.has(l.src))
+        : rawPostLabels;
+    const authorLabels =
+      acceptedSources && acceptedSources.size > 0
+        ? rawAuthorLabels.filter((l) => acceptedSources.has(l.src))
+        : rawAuthorLabels;
     const hydratedEmbed = state.embeds.get(postObj.uri);
     const threadGate = state.threadGates?.get(postObj.uri);
 
@@ -968,7 +1002,10 @@ export async function serializePostsEnhanced(
     if (threadGate) {
       postView.threadgate = {
         $type: 'app.bsky.feed.defs#threadgateView',
-        uri: postObj.uri,
+        uri: postObj.uri.replace(
+          '/app.bsky.feed.post/',
+          '/app.bsky.feed.threadgate/'
+        ),
         cid: (hydratedPost as { cid?: string } | undefined)?.cid || postObj.cid,
         record: {
           $type: 'app.bsky.feed.threadgate',
@@ -980,6 +1017,9 @@ export async function serializePostsEnhanced(
             ...((threadGate as { allowFollowing?: boolean }).allowFollowing
               ? [{ $type: 'app.bsky.feed.threadgate#followingRule' }]
               : []),
+            ...((threadGate as { allowFollowers?: boolean }).allowFollowers
+              ? [{ $type: 'app.bsky.feed.threadgate#followerRule' }]
+              : []),
             ...((threadGate as { allowListUris?: string[] }).allowListUris?.map(
               (uri: string) => ({
                 $type: 'app.bsky.feed.threadgate#listRule',
@@ -988,10 +1028,13 @@ export async function serializePostsEnhanced(
             ) || []),
           ],
           createdAt:
-            (threadGate as { createdAt?: string }).createdAt ||
-            postObj.createdAt.toISOString(),
+            (threadGate as { createdAt?: string | Date }).createdAt instanceof
+            Date
+              ? (threadGate as { createdAt: Date }).createdAt.toISOString()
+              : (threadGate as { createdAt?: string }).createdAt ||
+                postObj.createdAt.toISOString(),
         },
-        lists: (threadGate as { allowListUris?: string[] }).allowListUris || [],
+        lists: [],
       };
     }
 

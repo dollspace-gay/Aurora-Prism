@@ -1,12 +1,10 @@
-import { DidResolver } from '@atproto/identity';
+import { didResolver } from './did-resolver';
 
 class IdentityResolver {
-  private resolver: DidResolver;
   private cache: Map<string, string>;
   private resolving: Map<string, Promise<string | null>>;
 
   constructor() {
-    this.resolver = new DidResolver({});
     this.cache = new Map();
     this.resolving = new Map();
   }
@@ -22,20 +20,13 @@ class IdentityResolver {
 
     const promise = (async () => {
       try {
-        const didDoc = await this.resolver.resolve(did);
-
-        if (didDoc && didDoc.alsoKnownAs && didDoc.alsoKnownAs.length > 0) {
-          const handleUri = didDoc.alsoKnownAs[0];
-          const handle = handleUri.replace('at://', '');
-
-          this.cache.set(did, handle);
-          this.resolving.delete(did);
-
-          return handle;
+        // Delegate to didResolver.resolveDIDToHandle which enforces bidirectional handle verification
+        const verifiedHandle = await didResolver.resolveDIDToHandle(did);
+        if (verifiedHandle) {
+          this.cache.set(did, verifiedHandle);
         }
-
         this.resolving.delete(did);
-        return null;
+        return verifiedHandle;
       } catch {
         this.resolving.delete(did);
         return null;

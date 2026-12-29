@@ -49,6 +49,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def normalize_firehose_base_uri(relay_url: Optional[str]) -> str:
+    """Normalize RELAY_URL into the /xrpc base_uri expected by FirehoseSubscribeReposClient."""
+    url = (relay_url or "wss://bsky.network").strip().rstrip("/")
+    if url.endswith("/xrpc/com.atproto.sync.subscribeRepos"):
+        url = url[: -len("/xrpc/com.atproto.sync.subscribeRepos")]
+    elif url.endswith("/com.atproto.sync.subscribeRepos"):
+        url = url[: -len("/com.atproto.sync.subscribeRepos")]
+    if not url.endswith("/xrpc"):
+        url = f"{url}/xrpc"
+    return url
+
+
 class FirehoseConsumer:
     """
     Synchronous AT Protocol firehose consumer that pushes to Redis streams.
@@ -266,21 +278,32 @@ class FirehoseConsumer:
                                 continue
                             
                             # Serialize the record and ensure $type field is included
-                            if hasattr(record, 'model_dump'):
-                                record_data = record.model_dump()
+                            if isinstance(record, dict):
+                                record_data = dict(record)
+                            elif hasattr(record, 'model_dump'):
+                                try:
+                                    record_data = record.model_dump(by_alias=True, exclude_none=True)
+                                except TypeError:
+                                    record_data = record.model_dump()
                             elif hasattr(record, 'dict'):
-                                record_data = record.dict()
+                                try:
+                                    record_data = record.dict(by_alias=True, exclude_none=True)
+                                except TypeError:
+                                    record_data = record.dict()
                             else:
                                 record_data = {}
                             
-                            # CRITICAL: Add $type field from py_type attribute
-                            # The TypeScript event processor uses this to determine record type
+                            # CRITICAL: Add $type field from py_type attribute or path collection
+                            # The TypeScript/Python event processors use this to determine record type
                             if hasattr(record, 'py_type') and record.py_type:
                                 record_data["$type"] = record.py_type
-                            else:
-                                # No $type available - skip this op
-                                logger.debug(f"Skipping {op.action} op - no $type available: {op.path}")
-                                continue
+                            elif "$type" not in record_data:
+                                collection_nsid = op.path.split('/')[0] if '/' in op.path else None
+                                if collection_nsid:
+                                    record_data["$type"] = collection_nsid
+                                else:
+                                    logger.debug(f"Skipping {op.action} op - no $type available: {op.path}")
+                                    continue
                             
                             op_data["record"] = record_data
                             
@@ -320,10 +343,15 @@ class FirehoseConsumer:
             
             # Handle Identity messages
             elif isinstance(commit, models.ComAtprotoSyncSubscribeRepos.Identity):
-                data = {
-                    "did": commit.did,
-                    "handle": getattr(commit, 'handle', commit.did),
-                }
+                raw_handle = getattr(commit, 'handle', None)
+                clean_handle = (
+                    raw_handle
+                    if isinstance(raw_handle, str) and raw_handle and not raw_handle.startswith('did:')
+                    else None
+                )
+                data = {"did": commit.did}
+                if clean_handle:
+                    data["handle"] = clean_handle
                 seq = getattr(commit, 'seq', None)
                 self.push_to_redis("identity", data, seq)
                 if seq:
@@ -335,7 +363,7 @@ class FirehoseConsumer:
                     "type": "#identity",
                     "lexicon": "com.atproto.identity",
                     "did": commit.did,
-                    "action": f"→ {data['handle']}" if data['handle'] != commit.did else "update",
+                    "action": f"→ {clean_handle}" if clean_handle else "update",
                     "timestamp": time.strftime("%H:%M:%S"),
                 })
                 
@@ -348,6 +376,9 @@ class FirehoseConsumer:
                     "did": commit.did,
                     "active": getattr(commit, 'active', True),
                 }
+                account_status = getattr(commit, 'status', None)
+                if account_status:
+                    data["status"] = account_status
                 seq = getattr(commit, 'seq', None)
                 self.push_to_redis("account", data, seq)
                 if seq:
@@ -359,11 +390,26 @@ class FirehoseConsumer:
                     "type": "#account",
                     "lexicon": "com.atproto.account",
                     "did": commit.did,
-                    "action": "active" if data['active'] else "inactive",
+                    "action": "active" if data['active'] else (account_status or "inactive"),
                     "timestamp": time.strftime("%H:%M:%S"),
                 })
                 
                 # Update status heartbeat
+                self.update_status()
+
+            # Handle Sync v1.1 #sync messages
+            elif hasattr(models.ComAtprotoSyncSubscribeRepos, 'Sync') and isinstance(
+                commit, models.ComAtprotoSyncSubscribeRepos.Sync
+            ):
+                data = {
+                    "did": commit.did,
+                    "rev": getattr(commit, 'rev', None),
+                }
+                seq = getattr(commit, 'seq', None)
+                self.push_to_redis("sync", data, seq)
+                if seq:
+                    self.save_cursor(seq)
+                self.last_event_time = time.time()
                 self.update_status()
             
         except Exception as e:
@@ -382,8 +428,14 @@ class FirehoseConsumer:
             params = models.ComAtprotoSyncSubscribeRepos.Params(cursor=self.current_cursor)
             logger.info(f"Resuming from cursor: {self.current_cursor}")
         
-        logger.info(f"Connecting to firehose...")
-        self.client = FirehoseSubscribeReposClient(params)
+        base_uri = normalize_firehose_base_uri(self.relay_url)
+        recv_timeout = float(os.getenv("FIREHOSE_RECV_TIMEOUT", "300"))
+        logger.info(f"Connecting to firehose ({base_uri}, recv_timeout={recv_timeout}s)...")
+        self.client = FirehoseSubscribeReposClient(
+            params,
+            base_uri=base_uri,
+            recv_timeout=recv_timeout if recv_timeout > 0 else None,
+        )
         
         logger.info("Firehose client created")
         logger.info("Starting to listen for events...")

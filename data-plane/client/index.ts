@@ -215,11 +215,11 @@ export class DataPlaneClient {
       );
 
       // Create lookup map
-      const profileMap = new Map(
-        profiles
-          .map((p) => [p.did, p])
-          .concat(profiles.map((p) => [p.handle, p]))
-      );
+      const profileEntries: Array<[string, ProfileRecord]> = [
+        ...profiles.map((p): [string, ProfileRecord] => [p.did, p]),
+        ...profiles.map((p): [string, ProfileRecord] => [p.handle, p]),
+      ];
+      const profileMap = new Map<string, ProfileRecord>(profileEntries);
 
       // Resolve all pending requests
       allActors.forEach((actor) => {

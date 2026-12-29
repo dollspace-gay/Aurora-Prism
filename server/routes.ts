@@ -4,7 +4,18 @@ import { getErrorMessage, hasErrorStatus } from './utils/error-utils';
 import { createServer, type Server } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { Readable } from 'stream';
-import { firehoseClient } from './services/firehose';
+import { cborEncode } from '@atproto/lex-cbor';
+import { concat } from 'uint8arrays';
+import {
+  getAppViewPublicKeyMultibase,
+  signAtprotoBytes,
+  decodeDidWebHostAndPath,
+} from './utils/atproto-keys';
+import {
+  firehoseClient,
+  initializeAdditionalRelays,
+  additionalRelays,
+} from './services/firehose';
 import { metricsService } from './services/metrics';
 import { lexiconValidator } from './services/lexicon-validator';
 import { xrpcOrchestrator } from './services/xrpc/index';
@@ -120,6 +131,56 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Apply DataLoader middleware to all XRPC endpoints for optimized batching
   app.use('/xrpc', dataLoaderMiddleware);
 
+  // ATProto Labeler header negotiation (atproto-accept-labelers / atproto-content-labelers)
+  app.use('/xrpc', (req, res, next) => {
+    const defaultLabeler = process.env.APPVIEW_DID || '';
+    const acceptHeader = req.headers['atproto-accept-labelers'];
+    const rawHeader = Array.isArray(acceptHeader)
+      ? acceptHeader.join(',')
+      : acceptHeader;
+
+    const accepted: Array<{ did: string; redact: boolean }> = [];
+    const seen = new Set<string>();
+
+    if (typeof rawHeader === 'string' && rawHeader.trim() !== '') {
+      for (const entry of rawHeader.split(',')) {
+        const parts = entry
+          .trim()
+          .split(';')
+          .map((s) => s.trim());
+        const did = parts[0];
+        if (did && did.startsWith('did:') && !seen.has(did)) {
+          seen.add(did);
+          const redact = parts.slice(1).some((p) => p === 'redact');
+          accepted.push({ did, redact });
+        }
+      }
+    }
+
+    if (defaultLabeler && !seen.has(defaultLabeler)) {
+      seen.add(defaultLabeler);
+      accepted.push({ did: defaultLabeler, redact: true });
+    }
+
+    if (rawHeader !== undefined) {
+      (
+        req as Request & {
+          acceptedLabelerDids?: Set<string>;
+        }
+      ).acceptedLabelerDids = seen;
+    }
+
+    if (accepted.length > 0) {
+      res.setHeader(
+        'atproto-content-labelers',
+        accepted
+          .map((item) => (item.redact ? `${item.did};redact` : item.did))
+          .join(', ')
+      );
+    }
+    next();
+  });
+
   // Initialize Redis queue connection
   const { redisQueue } = await import('./services/redis-queue');
   await redisQueue.connect();
@@ -203,10 +264,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     firehoseClient.connect(workerId, totalWorkers);
 
     // Connect to additional relay sources (blacksky.app, etc.)
-    const {
-      initializeAdditionalRelays,
-      additionalRelays,
-    } = require('./services/firehose');
     initializeAdditionalRelays();
 
     if (additionalRelays.length > 0) {
@@ -260,44 +317,129 @@ export async function registerRoutes(app: Express): Promise<Server> {
       data: unknown;
       messageId: string;
     }
-    const processEvent = async (event: RedisEvent) => {
-      let success = false;
+
+    // Per-key ordering chains so operations for the same repo or target URI
+    // never race across pipelines or within a batch (prevents delete-before-create
+    // resurrection and aggregation race conditions while keeping independent repos concurrent).
+    const keyLocks = new Map<string, Promise<void>>();
+
+    const extractOrderingKeys = (event: RedisEvent): string[] => {
+      const keys = new Set<string>();
+      const d = event.data as Record<string, unknown> | null;
+      if (!d || typeof d !== 'object') return [];
+      if (typeof d.did === 'string') keys.add(`actor:${d.did}`);
+      if (typeof d.repo === 'string') {
+        const repo = d.repo;
+        keys.add(`actor:${repo}`);
+        if (Array.isArray(d.ops)) {
+          for (const op of d.ops as Array<Record<string, unknown>>) {
+            if (typeof op?.path === 'string') {
+              keys.add(`uri:at://${repo}/${op.path}`);
+            }
+            const rec = op?.record as Record<string, unknown> | undefined;
+            if (rec && typeof rec === 'object') {
+              const subj = rec.subject;
+              if (typeof subj === 'string') {
+                keys.add(
+                  subj.startsWith('at://') ? `uri:${subj}` : `actor:${subj}`
+                );
+              } else if (
+                subj &&
+                typeof subj === 'object' &&
+                typeof (subj as { uri?: unknown }).uri === 'string'
+              ) {
+                keys.add(`uri:${(subj as { uri: string }).uri}`);
+              }
+              if (typeof rec.list === 'string') keys.add(`uri:${rec.list}`);
+              if (typeof rec.post === 'string') keys.add(`uri:${rec.post}`);
+              const reply = rec.reply as
+                | { parent?: { uri?: string }; root?: { uri?: string } }
+                | undefined;
+              if (reply?.parent?.uri) keys.add(`uri:${reply.parent.uri}`);
+              if (reply?.root?.uri) keys.add(`uri:${reply.root.uri}`);
+            }
+          }
+        }
+      }
+      return Array.from(keys).sort();
+    };
+
+    const runWithOrderedLocks = async (
+      keys: string[],
+      fn: () => Promise<void>
+    ): Promise<void> => {
+      if (keys.length === 0) {
+        await fn();
+        return;
+      }
+      const releases: Array<() => void> = [];
+      const prevPromises: Promise<void>[] = [];
+      for (const k of keys) {
+        const prev = keyLocks.get(k) ?? Promise.resolve();
+        prevPromises.push(prev);
+        let release!: () => void;
+        const current = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const chained = prev.then(() => current);
+        keyLocks.set(k, chained);
+        releases.push(() => {
+          release();
+          if (keyLocks.get(k) === chained) {
+            keyLocks.delete(k);
+          }
+        });
+      }
+      await Promise.all(prevPromises);
       try {
-        if (event.type === 'commit') {
-          await eventProcessor.processCommit(event.data);
-        } else if (event.type === 'identity') {
-          await eventProcessor.processIdentity(event.data);
-        } else if (event.type === 'account') {
-          await eventProcessor.processAccount(event.data);
-        }
-        success = true;
-      } catch (error: unknown) {
-        const err = error as { code?: string };
-        if (err?.code === '23505' || err?.code === '23503') {
-          // Duplicate key or foreign key violation - treat as success
+        await fn();
+      } finally {
+        for (const rel of releases) rel();
+      }
+    };
+
+    const processEvent = async (event: RedisEvent) => {
+      const keys = extractOrderingKeys(event);
+      await runWithOrderedLocks(keys, async () => {
+        let success = false;
+        try {
+          if (event.type === 'commit') {
+            await eventProcessor.processCommit(event.data);
+          } else if (event.type === 'identity') {
+            await eventProcessor.processIdentity(event.data);
+          } else if (event.type === 'account') {
+            await eventProcessor.processAccount(event.data);
+          } else if (event.type === 'sync') {
+            await eventProcessor.processSync(event.data);
+          }
           success = true;
-        } else {
-          console.error(
-            `[REDIS] Worker ${workerId} error processing ${event.type}:`,
-            error
-          );
-          // Don't acknowledge - message will be retried
+        } catch (error: unknown) {
+          const err = error as { code?: string };
+          if (err?.code === '23505' || err?.code === '23503') {
+            // Duplicate key or foreign key violation - treat as success
+            success = true;
+          } else {
+            console.error(
+              `[REDIS] Worker ${workerId} error processing ${event.type}:`,
+              error
+            );
+            // Don't acknowledge - message will be retried
+          }
         }
-      }
 
-      // Acknowledge ONLY after successful processing
-      if (success) {
-        // Update cluster-wide metrics (buffered, flushed every 500ms)
-        const metricType =
-          event.type === 'commit'
-            ? '#commit'
-            : event.type === 'identity'
-              ? '#identity'
-              : '#account';
-        redisQueue.incrementClusterMetric(metricType);
+        // Acknowledge ONLY after successful processing
+        if (success) {
+          const metricType =
+            event.type === 'commit'
+              ? '#commit'
+              : event.type === 'identity'
+                ? '#identity'
+                : '#account';
+          redisQueue.incrementClusterMetric(metricType);
 
-        await redisQueue.ack(event.messageId);
-      }
+          await redisQueue.ack(event.messageId);
+        }
+      });
     };
 
     // Launch parallel consumer pipelines
@@ -405,37 +547,37 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!appviewDid) {
         return res.status(500).json({ error: 'APPVIEW_DID not configured' });
       }
-      const domain = appviewDid.replace('did:web:', '');
-      const verificationKey = process.env.APPVIEW_ATPROTO_PUBKEY_MULTIBASE;
+      const { origin } = appviewDid.startsWith('did:web:')
+        ? decodeDidWebHostAndPath(appviewDid)
+        : { origin: appviewDid };
+      const verificationKey = getAppViewPublicKeyMultibase();
       const basicDidDoc: Record<string, unknown> = {
         '@context': [
           'https://www.w3.org/ns/did/v1',
           'https://w3id.org/security/multikey/v1',
         ],
         id: appviewDid,
-        service: [
-          {
-            id: '#bsky_notif',
-            type: 'BskyNotificationService',
-            serviceEndpoint: `https://${domain}`,
-          },
-          {
-            id: '#bsky_appview',
-            type: 'BskyAppView',
-            serviceEndpoint: `https://${domain}`,
-          },
-        ],
-      };
-      if (verificationKey) {
-        basicDidDoc.verificationMethod = [
+        verificationMethod: [
           {
             id: `${appviewDid}#atproto`,
             type: 'Multikey',
             controller: appviewDid,
             publicKeyMultibase: verificationKey,
           },
-        ];
-      }
+        ],
+        service: [
+          {
+            id: '#bsky_notif',
+            type: 'BskyNotificationService',
+            serviceEndpoint: origin,
+          },
+          {
+            id: '#bsky_appview',
+            type: 'BskyAppView',
+            serviceEndpoint: origin,
+          },
+        ],
+      };
 
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -3428,7 +3570,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return;
       }
 
-      const { onDemandBackfill } = require('./services/on-demand-backfill');
+      const { onDemandBackfill } =
+        await import('./services/on-demand-backfill');
 
       // Trigger backfill (non-blocking)
       onDemandBackfill.backfillUser(did).catch((error: unknown) => {
@@ -3452,7 +3595,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Get on-demand backfill status
   app.get('/api/admin/backfill/pds/status', async (_req, res) => {
     try {
-      const { onDemandBackfill } = require('./services/on-demand-backfill');
+      const { onDemandBackfill } =
+        await import('./services/on-demand-backfill');
       const status = onDemandBackfill.getStatus();
       res.json(status);
     } catch (error) {
@@ -3489,6 +3633,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get(
     '/xrpc/com.atproto.label.queryLabels',
     xrpcOrchestrator.queryLabels.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/com.atproto.moderation.createReport',
+    xrpcOrchestrator.createReport.bind(xrpcOrchestrator)
   );
   app.post(
     '/xrpc/app.bsky.moderation.createReport',
@@ -3805,6 +3953,156 @@ export async function registerRoutes(app: Express): Promise<Server> {
     xrpcOrchestrator.initAgeAssurance.bind(xrpcOrchestrator)
   );
 
+  // ATProto Identity & Lexicon Resolution endpoints
+  app.get(
+    '/xrpc/com.atproto.identity.resolveHandle',
+    xrpcOrchestrator.resolveHandle.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/com.atproto.identity.resolveDid',
+    xrpcOrchestrator.resolveDid.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/com.atproto.identity.resolveIdentity',
+    xrpcOrchestrator.resolveIdentity.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/com.atproto.lexicon.resolveLexicon',
+    xrpcOrchestrator.resolveLexicon.bind(xrpcOrchestrator)
+  );
+
+  // Additional @atproto/api 0.34.3 Feed, Graph, Notification & Embed endpoints
+  app.get(
+    '/xrpc/app.bsky.feed.searchPostsV2',
+    xrpcOrchestrator.searchPostsV2.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.feed.getPostVersions',
+    xrpcOrchestrator.getPostVersions.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.feed.getFeedSkeleton',
+    xrpcOrchestrator.getFeedSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.graph.searchStarterPacksV2',
+    xrpcOrchestrator.searchStarterPacksV2.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.notification.getGroupedNotifications',
+    xrpcOrchestrator.getGroupedNotifications.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.embed.getEmbedExternalView',
+    xrpcOrchestrator.getEmbedExternalView.bind(xrpcOrchestrator)
+  );
+
+  // Age Assurance v2 endpoints
+  app.get(
+    '/xrpc/app.bsky.ageassurance.getConfig',
+    xrpcOrchestrator.getAgeAssuranceConfig.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.ageassurance.getState',
+    xrpcOrchestrator.getAgeAssuranceStateV2.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.ageassurance.begin',
+    xrpcOrchestrator.beginAgeAssurance.bind(xrpcOrchestrator)
+  );
+
+  // Draft endpoints
+  app.get(
+    '/xrpc/app.bsky.draft.getDrafts',
+    xrpcOrchestrator.getDrafts.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.draft.createDraft',
+    xrpcOrchestrator.createDraft.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.draft.updateDraft',
+    xrpcOrchestrator.updateDraft.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.draft.deleteDraft',
+    xrpcOrchestrator.deleteDraft.bind(xrpcOrchestrator)
+  );
+
+  // Contact Sync & Phone Verification endpoints
+  app.get(
+    '/xrpc/app.bsky.contact.getSyncStatus',
+    xrpcOrchestrator.getContactSyncStatus.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.contact.getMatches',
+    xrpcOrchestrator.getContactMatches.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.contact.importContacts',
+    xrpcOrchestrator.importContacts.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.contact.dismissMatch',
+    xrpcOrchestrator.dismissContactMatch.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.contact.removeData',
+    xrpcOrchestrator.removeContactData.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.contact.sendNotification',
+    xrpcOrchestrator.sendContactNotification.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.contact.startPhoneVerification',
+    xrpcOrchestrator.startPhoneVerification.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.contact.verifyPhone',
+    xrpcOrchestrator.verifyPhone.bind(xrpcOrchestrator)
+  );
+
+  // Atmosphere & Unspecced Discovery endpoints
+  app.get(
+    '/xrpc/app.bsky.unspecced.getAtmosphereApps',
+    xrpcOrchestrator.getAtmosphereApps.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getAtmosphereExploreTab',
+    xrpcOrchestrator.getAtmosphereExploreTab.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getAtmosphereExploreArticleRecommendations',
+    xrpcOrchestrator.getAtmosphereExploreArticleRecommendations.bind(
+      xrpcOrchestrator
+    )
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getAtmosphereTimelineV2',
+    xrpcOrchestrator.getAtmosphereTimelineV2.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedOnboardingUsers',
+    xrpcOrchestrator.getSuggestedOnboardingUsers.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedStarterPacks',
+    xrpcOrchestrator.getSuggestedStarterPacks.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersForDiscover',
+    xrpcOrchestrator.getSuggestedUsersForDiscover.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersForExplore',
+    xrpcOrchestrator.getSuggestedUsersForExplore.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersForSeeMore',
+    xrpcOrchestrator.getSuggestedUsersForSeeMore.bind(xrpcOrchestrator)
+  );
+
   // XRPC Proxy Middleware - catch-all for unhandled authenticated requests
   app.use(xrpcProxyMiddleware);
 
@@ -3902,38 +4200,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
     } catch {
       res.status(500).json({ error: 'Failed to describe server' });
-    }
-  });
-
-  // AT Protocol identity resolution endpoint (required for clients)
-  app.get('/xrpc/com.atproto.identity.resolveHandle', async (req, res) => {
-    try {
-      const handle = req.query.handle as string;
-
-      if (!handle) {
-        return res.status(400).json({
-          error: 'InvalidRequest',
-          message: 'handle parameter is required',
-        });
-      }
-
-      // Resolve handle to DID using the DID resolver service
-      const did = await didResolver.resolveHandle(handle);
-
-      if (!did) {
-        return res.status(400).json({
-          error: 'HandleNotFound',
-          message: `Unable to resolve handle: ${handle}`,
-        });
-      }
-
-      res.json({ did });
-    } catch (error) {
-      console.error('[XRPC] resolveHandle error:', error);
-      res.status(500).json({
-        error: 'InternalServerError',
-        message: 'Failed to resolve handle',
-      });
     }
   });
 
@@ -4662,25 +4928,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
     // Auto-discover XRPC routes from the Express app
     const xrpcRoutes: Array<{ method: string; path: string }> = [];
 
-    // Access the Express router stack to find all XRPC routes
-    app._router.stack.forEach(
-      (middleware: {
+    // Access the Express 5 (app.router) or Express 4 (app._router) stack to find all XRPC routes
+    const routerStack =
+      (
+        app as Express & {
+          router?: { stack?: unknown[] };
+          _router?: { stack?: unknown[] };
+        }
+      ).router?.stack ??
+      (app as Express & { _router?: { stack?: unknown[] } })._router?.stack ??
+      [];
+    (
+      routerStack as Array<{
         route?: { path: string; methods: Record<string, boolean> };
-      }) => {
-        if (middleware.route) {
-          const path = middleware.route.path;
-          if (path.startsWith('/xrpc/')) {
-            const methods = Object.keys(middleware.route.methods);
-            methods.forEach((method) => {
-              xrpcRoutes.push({
-                method: method.toUpperCase(),
-                path,
-              });
+      }>
+    ).forEach((middleware) => {
+      if (middleware.route) {
+        const path = middleware.route.path;
+        if (path.startsWith('/xrpc/')) {
+          const methods = Object.keys(middleware.route.methods);
+          methods.forEach((method) => {
+            xrpcRoutes.push({
+              method: method.toUpperCase(),
+              path,
             });
-          }
+          });
         }
       }
-    );
+    });
 
     // Build endpoint list from discovered routes
     const endpoints = xrpcRoutes.map((route) => {
@@ -5002,9 +5277,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // WebSocket server for real-time updates (admin only)
+  // Using noServer: true with a single upgrade router so /ws and
+  // /xrpc/com.atproto.label.subscribeLabels do not collide on HTTP upgrades.
   const wss = new WebSocketServer({
-    server: httpServer,
-    path: '/ws',
+    noServer: true,
     perMessageDeflate: false, // Disable compression to avoid RSV1 frame errors
   });
 
@@ -5181,46 +5457,103 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // WebSocket server for label subscriptions (com.atproto.label.subscribeLabels)
-  // Per AT Protocol spec, this endpoint is publicly accessible for label distribution
-  // Optional: Could add authentication for rate limiting or access control if needed
+  // Per AT Protocol Event Stream & Label specs: streams binary DAG-CBOR framed
+  // ({ op: 1, t: "#labels" } + { seq, labels }) messages with signed label objects.
   const labelWss = new WebSocketServer({
-    server: httpServer,
-    path: '/xrpc/com.atproto.label.subscribeLabels',
+    noServer: true,
     perMessageDeflate: false, // Disable compression to avoid RSV1 frame errors
   });
+
+  // Single HTTP Upgrade router dispatching to the matching WebSocketServer
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const parsedUrl = new URL(
+        request.url || '/',
+        `http://${request.headers.host || 'localhost'}`
+      );
+      if (parsedUrl.pathname === '/ws') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      } else if (
+        parsedUrl.pathname === '/xrpc/com.atproto.label.subscribeLabels'
+      ) {
+        labelWss.handleUpgrade(request, socket, head, (ws) => {
+          labelWss.emit('connection', ws, request);
+        });
+      } else {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  const encodeLabelStreamFrame = (
+    seq: number,
+    labelsList: Array<{
+      src: string;
+      subject: string;
+      cid?: string | null;
+      val: string;
+      neg?: boolean;
+      createdAt: Date | string;
+    }>
+  ): Uint8Array => {
+    const signedLabels = labelsList.map((label) => {
+      const cts =
+        label.createdAt instanceof Date
+          ? label.createdAt.toISOString()
+          : label.createdAt;
+      const unsigned: Record<string, unknown> = {
+        ver: 1,
+        src: label.src,
+        uri: label.subject,
+        val: label.val,
+        cts,
+      };
+      if (label.cid && label.cid.trim() !== '') {
+        unsigned.cid = label.cid;
+      }
+      if (label.neg) {
+        unsigned.neg = true;
+      }
+      const sig = signAtprotoBytes(
+        cborEncode(unsigned as unknown as Parameters<typeof cborEncode>[0])
+      );
+      return { ...unsigned, sig };
+    });
+
+    const headerBytes = cborEncode({ op: 1, t: '#labels' });
+    const bodyBytes = cborEncode({ seq, labels: signedLabels });
+    return concat([headerBytes, bodyBytes]);
+  };
+
+  const encodeLabelStreamErrorFrame = (
+    error: string,
+    message: string
+  ): Uint8Array => {
+    return concat([cborEncode({ op: -1 }), cborEncode({ error, message })]);
+  };
 
   // Listen for label events from label service and broadcast to all connected clients
   const broadcastLabelToClients = (
     label: {
       src: string;
       subject: string;
+      cid?: string | null;
       val: string;
       neg: boolean;
       createdAt: Date | string;
     },
     eventId: number
   ) => {
-    const message = JSON.stringify({
-      seq: eventId,
-      labels: [
-        {
-          ver: 1,
-          src: label.src,
-          uri: label.subject,
-          cid: '',
-          val: label.val,
-          neg: label.neg,
-          cts:
-            label.createdAt instanceof Date
-              ? label.createdAt.toISOString()
-              : label.createdAt,
-        },
-      ],
-    });
+    const frame = encodeLabelStreamFrame(eventId, [label]);
 
     labelWss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(message);
+        client.send(frame, { binary: true });
       }
     });
   };
@@ -5241,40 +5574,80 @@ export async function registerRoutes(app: Express): Promise<Server> {
     broadcastLabelToClients({ ...label, neg: true }, event.id);
   });
 
-  labelWss.on('connection', (ws: WebSocket) => {
+  labelWss.on('connection', (ws: WebSocket, req) => {
     console.log('[LABEL_WS] Client connected to label subscription');
 
-    let lastSeenId = 0;
+    let requestedCursor: number | null = null;
+    try {
+      const url = new URL(
+        req.url || '/',
+        `http://${req.headers.host || 'localhost'}`
+      );
+      const cursorParam = url.searchParams.get('cursor');
+      if (cursorParam !== null) {
+        const parsed = parseInt(cursorParam, 10);
+        if (!Number.isNaN(parsed)) {
+          requestedCursor = parsed;
+        }
+      }
+    } catch {
+      // ignore URL parse error
+    }
+
+    let lastSeenId = requestedCursor ?? 0;
+    let initialSent = false;
 
     // Send initial labels and then stream new events
     const streamLabels = async () => {
       try {
         const events = await labelService.getRecentLabelEvents(100);
+        const ordered = [...events].sort((a, b) => a.id - b.id);
+        const maxEventId =
+          ordered.length > 0 ? ordered[ordered.length - 1].id : 0;
 
-        for (const event of events) {
+        if (
+          !initialSent &&
+          requestedCursor !== null &&
+          requestedCursor > maxEventId
+        ) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              encodeLabelStreamErrorFrame(
+                'FutureCursor',
+                'Requested cursor is in the future'
+              ),
+              { binary: true }
+            );
+            ws.close(1008, 'FutureCursor');
+          }
+          return;
+        }
+
+        let sentAny = false;
+        for (const event of ordered) {
           if (event.id > lastSeenId) {
             const label = await storage.getLabel(event.labelUri);
             if (label && ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  seq: event.id,
-                  labels: [
-                    {
-                      ver: 1,
-                      src: label.src,
-                      uri: label.subject,
-                      cid: '',
-                      val: label.val,
-                      neg: label.neg,
-                      cts: label.createdAt.toISOString(),
-                    },
-                  ],
-                })
-              );
+              const frame = encodeLabelStreamFrame(event.id, [
+                {
+                  src: label.src,
+                  subject: label.subject,
+                  val: label.val,
+                  neg: label.neg,
+                  createdAt: label.createdAt,
+                },
+              ]);
+              ws.send(frame, { binary: true });
               lastSeenId = event.id;
+              sentAny = true;
             }
           }
         }
+
+        if (!initialSent && !sentAny && ws.readyState === WebSocket.OPEN) {
+          ws.send(encodeLabelStreamFrame(maxEventId, []), { binary: true });
+        }
+        initialSent = true;
       } catch (error) {
         console.error('[LABEL_WS] Error streaming labels:', error);
       }
