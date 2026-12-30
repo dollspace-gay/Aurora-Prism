@@ -125,6 +125,9 @@ async function cleanFixtures() {
     await db.query(`DELETE FROM starter_packs WHERE creator_did = $1`, [did]);
     await db.query(`DELETE FROM labeler_services WHERE creator_did = $1`, [did]);
     await db.query(`DELETE FROM labels WHERE subject LIKE $1`, [`%${did}%`]);
+    await db.query(`DELETE FROM post_aggregations WHERE post_uri LIKE $1`, [`at://${did}/%`]);
+    await db.query(`DELETE FROM post_versions WHERE post_uri LIKE $1`, [`at://${did}/%`]);
+    await db.query(`DELETE FROM feed_interactions WHERE user_did = $1`, [did]);
     await db.query(`DELETE FROM feed_items WHERE originator_did = $1`, [did]);
     await db.query(`DELETE FROM posts WHERE author_did = $1`, [did]);
     await db.query(`DELETE FROM sessions WHERE user_did = $1`, [did]);
@@ -134,6 +137,12 @@ async function cleanFixtures() {
     `INSERT INTO authorized_admins (did, handle) VALUES ($1, $2) ON CONFLICT (did) DO NOTHING`,
     [ADMIN.did, ADMIN.handle]
   );
+  const cacheKeys = await redis.keys('*regbob23456723456723456b*');
+  const aliceKeys = await redis.keys('*regalice234567234567234a*');
+  const allKeys = [...cacheKeys, ...aliceKeys];
+  if (allKeys.length > 0) {
+    await redis.del(...allKeys);
+  }
   await fetch(`${APPVIEW_URL}/api/cache/clear-hydration`, { method: 'POST' }).catch(() => {});
 }
 
@@ -602,11 +611,57 @@ async function run() {
     `HTTP ${batchPostsRes.status} body=${batchPostsRes.text.slice(0, 120)}`
   );
 
+  // R16: Data-Plane /getPosts and /getTimeline preserve 0-interaction posts (leftJoin post_aggregations)
+  const zeroAggUri = `at://${ALICE.did}/app.bsky.feed.post/3lregzeroagg1`;
+  await db.query(
+    `INSERT INTO posts (uri, cid, author_did, text, created_at)
+     VALUES ($1, $2, $3, 'Post with no post_aggregations row yet', NOW())
+     ON CONFLICT (uri) DO NOTHING`,
+    [zeroAggUri, SAMPLE_CID, ALICE.did]
+  );
+  const zeroAggRes = await req(
+    `/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(zeroAggUri)}`,
+    { token: aliceToken }
+  );
+  check(
+    'R16',
+    'getPosts returns newly indexed posts even when no post_aggregations row exists yet (Data-Plane leftJoin regression)',
+    zeroAggRes.status === 200 && zeroAggRes.json?.posts?.[0]?.uri === zeroAggUri,
+    `HTTP 200 containing ${zeroAggUri}`,
+    `HTTP ${zeroAggRes.status} posts=${JSON.stringify((zeroAggRes.json?.posts || []).map((p) => p.uri))}`
+  );
+
+  // R17: app.bsky.feed.sendInteractions accepts full ATProto NSID interaction event tokens (app.bsky.feed.defs#*)
+  const sendIntRes = await req('/xrpc/app.bsky.feed.sendInteractions', {
+    method: 'POST',
+    token: aliceToken,
+    body: {
+      interactions: [
+        {
+          item: zeroAggUri,
+          event: 'app.bsky.feed.defs#interactionLike',
+          feedContext: 'reg-test',
+        },
+        {
+          item: zeroAggUri,
+          event: 'app.bsky.feed.defs#requestMore',
+        },
+      ],
+    },
+  });
+  check(
+    'R17',
+    'app.bsky.feed.sendInteractions accepts canonical app.bsky.feed.defs#* interaction event tokens',
+    sendIntRes.status === 200,
+    'HTTP 200 {}',
+    `HTTP ${sendIntRes.status} ${sendIntRes.text.slice(0, 120)}`
+  );
+
   await cleanFixtures();
   await redis.quit();
   await db.end();
 
-  const totalChecks = 15;
+  const totalChecks = 17;
   console.log(
     `\nCompleted ${totalChecks} regression checks: ${totalChecks - failures.length} PASS, ${failures.length} FAIL`
   );

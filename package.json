@@ -91,6 +91,7 @@
     "react-hook-form": "^7.94.0",
     "react-resizable-panels": "^4.28.2",
     "recharts": "^3.11.3",
+    "sharp": "^0.35.6",
     "tailwind-merge": "^3.7.3",
     "uint8arrays": "^6.1.1",
     "vaul": "^1.1.2",

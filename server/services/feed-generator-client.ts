@@ -6,6 +6,11 @@ import { db } from '../db';
 import { blocks } from '@shared/schema';
 import { eq } from 'drizzle-orm';
 import { isUrlSafeToFetch } from '../utils/security';
+import {
+  decodeDidWebHostAndPath,
+  isLoopbackHost,
+  mintAtprotoServiceJwt,
+} from '../utils/atproto-keys';
 
 // Feed skeleton reason types (repost, pin, etc.)
 interface SkeletonReasonRepost {
@@ -66,7 +71,10 @@ export class FeedGeneratorClient {
   async getFeedSkeleton(
     serviceEndpoint: string,
     params: FeedGeneratorParams,
-    options?: { viewerAuthorization?: string | undefined }
+    options?: {
+      viewerAuthorization?: string | undefined;
+      viewerDid?: string | undefined;
+    }
   ): Promise<{ feed: SkeletonFeedPost[]; cursor?: string }> {
     try {
       const url = new URL(
@@ -81,8 +89,15 @@ export class FeedGeneratorClient {
 
       console.log(`[FeedGenClient] Fetching skeleton from ${url.toString()}`);
 
+      const appviewDid = process.env.APPVIEW_DID || '';
+      const isTrustedLoopback =
+        isLoopbackHost(url.hostname) &&
+        (process.env.ALLOW_LOOPBACK_FEEDGEN === 'true' ||
+          (appviewDid.startsWith('did:web:') &&
+            isLoopbackHost(decodeDidWebHostAndPath(appviewDid).host)));
+
       // SSRF protection: validate the service endpoint before fetching
-      if (!isUrlSafeToFetch(url.toString())) {
+      if (!isTrustedLoopback && !isUrlSafeToFetch(url.toString())) {
         console.error(
           `[FeedGenClient] SSRF protection: blocked fetch to unsafe URL: ${url.toString()}`
         );
@@ -93,17 +108,54 @@ export class FeedGeneratorClient {
         Accept: 'application/json',
       };
 
-      // Forward viewer Authorization to feed generator when present
-      // This is OPTIONAL per AT Protocol spec - feed generators work without auth
+      // Forward explicit feedgen-scoped Authorization or mint a signed ATProto service-auth JWT
       if (options?.viewerAuthorization) {
         headers['Authorization'] = options.viewerAuthorization;
-        console.log(
-          `[FeedGenClient] Forwarded viewer Authorization header to feedgen`
-        );
+      } else if (options?.viewerDid && params.feedGeneratorDid && appviewDid) {
+        let pdsIssuedServiceJwt: string | null = null;
+        try {
+          const { getUserSessionForDid } =
+            await import('./xrpc/utils/auth-helpers');
+          const session = (await getUserSessionForDid(options.viewerDid)) as {
+            accessToken?: string;
+            pdsEndpoint?: string;
+          } | null;
+          if (
+            session?.accessToken &&
+            session.accessToken !== 'tok' &&
+            session.pdsEndpoint &&
+            isUrlSafeToFetch(session.pdsEndpoint)
+          ) {
+            const saUrl = new URL(
+              '/xrpc/com.atproto.server.getServiceAuth',
+              session.pdsEndpoint
+            );
+            saUrl.searchParams.set('aud', params.feedGeneratorDid);
+            saUrl.searchParams.set('lxm', 'app.bsky.feed.getFeedSkeleton');
+            const saRes = await fetch(saUrl.toString(), {
+              headers: { Authorization: `Bearer ${session.accessToken}` },
+              signal: AbortSignal.timeout(3000),
+            });
+            if (saRes.ok) {
+              const saData = (await saRes.json()) as { token?: string };
+              if (saData.token) pdsIssuedServiceJwt = saData.token;
+            }
+          }
+        } catch {
+          // Fall back to AppView-signed service JWT below
+        }
+
+        const serviceJwt =
+          pdsIssuedServiceJwt ||
+          mintAtprotoServiceJwt({
+            iss: appviewDid,
+            sub: options.viewerDid,
+            aud: params.feedGeneratorDid,
+            lxm: 'app.bsky.feed.getFeedSkeleton',
+            expiresInSec: 60,
+          });
+        headers['Authorization'] = `Bearer ${serviceJwt}`;
       }
-      // NOTE: We intentionally do NOT send AppView service auth tokens
-      // because feed generators are public endpoints and most don't expect/validate them
-      // This prevents the "DID syntax didn't validate" error from feed generators
 
       const response = await fetch(url.toString(), {
         method: 'GET',
@@ -345,6 +397,7 @@ export class FeedGeneratorClient {
 
     const skeleton = await this.getFeedSkeleton(endpoint, paramsWithDid, {
       viewerAuthorization: options?.viewerAuthorization,
+      viewerDid: options?.viewerDid,
     });
 
     const hydrated = await this.hydrateSkeleton(

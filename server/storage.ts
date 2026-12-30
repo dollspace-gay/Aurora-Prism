@@ -2503,6 +2503,8 @@ export class DatabaseStorage implements IStorage {
         pinnedPost: row.pinned_post ?? null,
         active: row.active ?? true,
         status: row.status ?? null,
+        repoRev: row.repo_rev ?? null,
+        verifiedPhoneHash: row.verified_phone_hash ?? null,
         searchVector: null,
         createdAt:
           row.created_at instanceof Date
@@ -3348,6 +3350,15 @@ export class DatabaseStorage implements IStorage {
       .values(notification)
       .onConflictDoNothing()
       .returning();
+    if (newNotification) {
+      import('./services/push-delivery')
+        .then(({ pushDeliveryService }) =>
+          pushDeliveryService.dispatchNotification(newNotification)
+        )
+        .catch((err) => {
+          console.error('[PUSH] Dispatch error:', err);
+        });
+    }
     return newNotification;
   }
 

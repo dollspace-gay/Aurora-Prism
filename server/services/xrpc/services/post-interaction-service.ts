@@ -6,7 +6,11 @@
 
 import type { Request, Response } from 'express';
 import { z } from 'zod';
+import { asc, eq } from 'drizzle-orm';
+import { db } from '../../../db';
+import { postVersions } from '@shared/schema';
 import { storage } from '../../../storage';
+import { dataPlaneClient } from '../../../../data-plane/client';
 import { labelService } from '../../label';
 import { handleError } from '../utils/error-handler';
 import { maybeAvatar, serializePosts } from '../utils/serializers';
@@ -29,7 +33,23 @@ export async function getPosts(req: Request, res: Response): Promise<void> {
     const viewerDid = await getAuthenticatedDid(req);
 
     console.log('[getPosts] Fetching %d posts', params.uris.length);
-    const posts = await storage.getPosts(params.uris);
+    let targetUris = params.uris;
+    if (dataPlaneClient.isEnabled() && params.uris.length > 0) {
+      try {
+        const dpRes = await dataPlaneClient.getPostsBatch(params.uris);
+        if (Array.isArray(dpRes?.posts)) {
+          res.setHeader('x-aurora-data-plane', 'hit');
+          targetUris = dpRes.posts.map((p) => p.uri);
+        }
+      } catch (dpErr) {
+        console.warn(
+          '[getPosts] Data-Plane fallback to direct storage:',
+          dpErr instanceof Error ? dpErr.message : dpErr
+        );
+      }
+    }
+    const posts =
+      targetUris.length > 0 ? await storage.getPosts(targetUris) : [];
     console.log('[getPosts] Found %d posts in database', posts.length);
 
     if (posts.length === 0) {
@@ -648,15 +668,55 @@ export async function getPostVersions(
       return;
     }
 
-    const serialized = await serializePosts(
+    const [baseView] = await serializePosts(
       [post],
       viewerDid || undefined,
       req
     );
+    if (!baseView) {
+      res.status(404).json({
+        error: 'NotFound',
+        message: 'Post not found',
+      });
+      return;
+    }
+
+    // Fetch archived revision snapshots ordered oldest -> newest so index 0 is original
+    const archived = await db
+      .select()
+      .from(postVersions)
+      .where(eq(postVersions.postUri, params.uri))
+      .orderBy(asc(postVersions.id));
+
+    if (archived.length === 0) {
+      res.json({
+        uri: params.uri,
+        versions: [baseView],
+      });
+      return;
+    }
+
+    const originalIndexedAt = archived[0].indexedAt.toISOString();
+    const versionViews = archived
+      .map((ver, idx) => {
+        const view: Record<string, unknown> = {
+          ...baseView,
+          cid: ver.cid,
+          record: ver.record,
+          indexedAt: originalIndexedAt,
+        };
+        if (idx > 0) {
+          view.editedAt = ver.indexedAt.toISOString();
+        } else {
+          delete view.editedAt;
+        }
+        return view;
+      })
+      .reverse(); // Newest first per app.bsky.feed.getPostVersions lexicon spec
 
     res.json({
       uri: params.uri,
-      versions: serialized,
+      versions: versionViews,
     });
   } catch (error) {
     handleError(res, error, 'getPostVersions');

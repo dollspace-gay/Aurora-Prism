@@ -228,17 +228,36 @@ class FirehoseConsumer:
                 seq = commit.seq
                 self.save_cursor(seq)
                 
-                # Parse the commit operations
+                # Parse the commit operations and forward rev/time/seq metadata
                 data = {
                     "repo": commit.repo,
+                    "rev": getattr(commit, "rev", None),
+                    "since": getattr(commit, "since", None),
+                    "time": getattr(commit, "time", None),
+                    "seq": str(seq) if seq is not None else None,
                     "ops": [],
                 }
                 
-                # Parse CAR blocks if available
+                # Parse CAR blocks if available and verify root commit DID & rev
                 car = None
                 if commit.blocks:
                     try:
                         car = CAR.from_bytes(commit.blocks)
+                        if car.root and car.root in car.blocks:
+                            root_block = car.blocks.get(car.root)
+                            if isinstance(root_block, dict):
+                                signed_did = root_block.get("did")
+                                signed_rev = root_block.get("rev")
+                                if signed_did and signed_did != commit.repo:
+                                    logger.warning(
+                                        f"Rejected commit seq={seq}: header repo={commit.repo} != signed commit.did={signed_did}"
+                                    )
+                                    return
+                                if signed_rev and data["rev"] and signed_rev != data["rev"]:
+                                    logger.warning(
+                                        f"Rejected commit seq={seq}: frame rev={data['rev']} != signed commit.rev={signed_rev}"
+                                    )
+                                    return
                     except Exception as e:
                         logger.debug(f"Could not parse CAR: {e}")
                 

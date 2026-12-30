@@ -130,6 +130,49 @@ export function signAtprotoBytes(data: Uint8Array): Uint8Array {
   return sig.toCompactRawBytes();
 }
 
+function base64UrlEncode(input: Uint8Array | string): string {
+  const buf =
+    typeof input === 'string'
+      ? Buffer.from(input, 'utf-8')
+      : Buffer.from(input);
+  return buf
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+export function mintAtprotoServiceJwt(params: {
+  iss: string;
+  aud: string;
+  sub?: string;
+  lxm?: string;
+  expiresInSec?: number;
+}): string {
+  const key = getAppViewSigningKey();
+  const alg = key.curve === 'p256' ? 'ES256' : 'ES256K';
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + (params.expiresInSec ?? 60);
+  const jti = crypto.randomBytes(16).toString('hex');
+
+  const header = { typ: 'JWT', alg };
+  const payload: Record<string, unknown> = {
+    iss: params.iss,
+    aud: params.aud,
+    iat: now,
+    exp,
+    jti,
+  };
+  if (params.sub) payload.sub = params.sub;
+  if (params.lxm) payload.lxm = params.lxm;
+
+  const signingInput = `${base64UrlEncode(JSON.stringify(header))}.${base64UrlEncode(
+    JSON.stringify(payload)
+  )}`;
+  const sigBytes = signAtprotoBytes(new TextEncoder().encode(signingInput));
+  return `${signingInput}.${base64UrlEncode(sigBytes)}`;
+}
+
 export function isLoopbackHost(hostOrHostname: string): boolean {
   const hostname = hostOrHostname
     .replace(/^\[/, '')

@@ -36,7 +36,7 @@ const DEFAULT_CACHE_CONFIG: CacheConfig = {
   ttl: {
     profile: 300, // 5 minutes
     post: 180, // 3 minutes
-    feed: 60, // 1 minute (feeds change frequently)
+    feed: parseInt(process.env.DATA_PLANE_FEED_CACHE_TTL || '0', 10), // 0s default for read-your-writes timeline consistency
     thread: 120, // 2 minutes
   },
 };
@@ -68,6 +68,7 @@ interface BatchQueue {
  */
 export class DataPlaneClient {
   private baseUrl: string;
+  private explicitBaseUrl?: string;
   private timeout: number;
   private redis: Redis | null = null;
   private cacheConfig: CacheConfig;
@@ -81,6 +82,7 @@ export class DataPlaneClient {
     timeout: number = 5000,
     cacheConfig?: Partial<CacheConfig>
   ) {
+    this.explicitBaseUrl = baseUrl;
     this.baseUrl =
       baseUrl || process.env.DATA_PLANE_URL || 'http://localhost:5001';
     this.timeout = timeout;
@@ -96,8 +98,26 @@ export class DataPlaneClient {
       },
     };
 
-    // Initialize Redis if caching is enabled
-    if (this.cacheConfig.enabled) {
+    // Initialize Redis only if data-plane is explicitly enabled
+    if (this.cacheConfig.enabled && this.isEnabled()) {
+      this.initRedis();
+    }
+  }
+
+  public isEnabled(): boolean {
+    return Boolean(
+      this.explicitBaseUrl ||
+      process.env.DATA_PLANE_ENABLED === 'true' ||
+      process.env.DATA_PLANE_URL
+    );
+  }
+
+  private getEffectiveBaseUrl(): string {
+    return this.explicitBaseUrl || process.env.DATA_PLANE_URL || this.baseUrl;
+  }
+
+  private ensureRedis(): void {
+    if (!this.redis && this.cacheConfig.enabled && this.isEnabled()) {
       this.initRedis();
     }
   }
@@ -139,6 +159,7 @@ export class DataPlaneClient {
   }
 
   private async getFromCache<T>(key: string): Promise<T | null> {
+    this.ensureRedis();
     if (!this.redis || !this.isRedisConnected || !this.cacheConfig.enabled) {
       return null;
     }
@@ -159,7 +180,12 @@ export class DataPlaneClient {
     value: T,
     ttl: number
   ): Promise<void> {
-    if (!this.redis || !this.isRedisConnected || !this.cacheConfig.enabled) {
+    if (
+      ttl <= 0 ||
+      !this.redis ||
+      !this.isRedisConnected ||
+      !this.cacheConfig.enabled
+    ) {
       return;
     }
 
@@ -356,14 +382,17 @@ export class DataPlaneClient {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeout);
 
-        const response = await fetch(`${this.baseUrl}${endpoint}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        });
+        const response = await fetch(
+          `${this.getEffectiveBaseUrl()}${endpoint}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          }
+        );
 
         clearTimeout(timeoutId);
 
@@ -608,6 +637,10 @@ export class DataPlaneClient {
     });
   }
 
+  async getPostsBatch(uris: string[]): Promise<{ posts: PostRecord[] }> {
+    return this.getPosts(uris);
+  }
+
   // Graph queries
 
   async getFollowers(
@@ -729,7 +762,7 @@ export class DataPlaneClient {
     const timeoutId = setTimeout(() => controller.abort(), 2000);
 
     try {
-      const response = await fetch(`${this.baseUrl}/health`, {
+      const response = await fetch(`${this.getEffectiveBaseUrl()}/health`, {
         signal: controller.signal,
       });
       clearTimeout(timeoutId);

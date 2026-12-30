@@ -959,8 +959,20 @@ export class DIDResolver {
       return null;
     }
 
-    // Validate URL to prevent SSRF attacks
-    if (!isUrlSafeToFetch(endpoint)) {
+    // Validate URL to prevent SSRF attacks (allowing trusted loopback when configured)
+    let isTrustedLoopback = false;
+    try {
+      const parsed = new URL(endpoint);
+      isTrustedLoopback =
+        process.env.ALLOW_LOOPBACK_FEEDGEN === 'true' &&
+        (parsed.hostname === '127.0.0.1' ||
+          parsed.hostname === 'localhost' ||
+          parsed.hostname === '::1');
+    } catch {
+      isTrustedLoopback = false;
+    }
+
+    if (!isTrustedLoopback && !isUrlSafeToFetch(endpoint)) {
       smartConsole.warn(
         `[DID_RESOLVER] Feed Generator endpoint failed security validation for ${didDoc.id}: ${endpoint}`
       );

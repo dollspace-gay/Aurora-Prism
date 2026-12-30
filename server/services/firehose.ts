@@ -4,6 +4,7 @@ import { cborDecodeAll } from '@atproto/lex-cbor';
 import { metricsService } from './metrics';
 import { logCollector } from './log-collector';
 import { redisQueue } from './redis-queue';
+import { commitVerifier } from './commit-verifier';
 
 // Force `ws` WebSocket globally for @skyware/firehose so Node 22+ uses `ws`
 // (which provides .ping() / 'pong' / 'unexpected-response') instead of Undici's WebSocket.
@@ -317,6 +318,34 @@ export class FirehoseClient {
         // Update last event time for stall detection
         this.lastEventTime = Date.now();
 
+        // Cryptographically verify Repo v3 CAR root commit, MST proofs, and DID signing key signature
+        if (process.env.FIREHOSE_VERIFY_COMMITS !== 'false') {
+          const verification = await commitVerifier.verifyFirehoseCommit({
+            repo: commit.repo,
+            rev: commit.rev,
+            blocks: commit.blocks,
+            ops: commit.ops.map((op) => ({
+              action: op.action,
+              path: op.path,
+              cid: 'cid' in op ? op.cid : null,
+            })),
+          });
+          if (!verification.valid) {
+            console.warn(
+              `[FIREHOSE] Rejected unverified commit from ${commit.repo} (seq=${commit.seq}): ${verification.reason}`
+            );
+            metricsService.incrementError();
+            return;
+          }
+        }
+
+        if (!commit.ops || commit.ops.length === 0) {
+          console.warn(
+            `[FIREHOSE] Dropping commit with 0 valid verified ops from ${commit.repo} (seq=${commit.seq})`
+          );
+          return;
+        }
+
         metricsService.incrementEvent('#commit');
 
         // Track firehose network bytes (estimate: commit event + ops data)
@@ -334,6 +363,10 @@ export class FirehoseClient {
 
         const event = {
           repo: commit.repo,
+          rev: commit.rev,
+          since: commit.since ?? null,
+          time: commit.time,
+          seq: commit.seq ? String(commit.seq) : undefined,
           ops: commit.ops.map((op) => {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Building dynamic event structure
             const baseOp: Record<string, any> = {
@@ -381,6 +414,7 @@ export class FirehoseClient {
       this.client.on('identity', async (identity) => {
         // Update last event time for stall detection
         this.lastEventTime = Date.now();
+        commitVerifier.invalidateSigningKey(identity.did);
 
         metricsService.incrementEvent('#identity');
 

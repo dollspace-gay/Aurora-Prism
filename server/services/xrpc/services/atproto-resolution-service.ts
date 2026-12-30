@@ -9,17 +9,29 @@
  * - app.bsky.contact.{getSyncStatus,getMatches,importContacts,dismissMatch,removeData,sendNotification,startPhoneVerification,verifyPhone}
  */
 
+import crypto from 'crypto';
 import type { Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { cborEncode } from '@atproto/lex-cbor';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { db } from '../../../db';
-import { genericRecords } from '@shared/schema';
-import { and, eq, sql } from 'drizzle-orm';
+import {
+  blocks,
+  contactMatches,
+  contactVerifications,
+  follows,
+  genericRecords,
+  users,
+} from '@shared/schema';
+import { and, asc, desc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import { storage } from '../../../storage';
 import { didResolver } from '../../did-resolver';
 import { resolveBuiltInLexiconSchema } from '../../lexicon-validator';
+import { isUrlSafeToFetch, safeFetch } from '../../../utils/security';
+import { isLoopbackHost } from '../../../utils/atproto-keys';
+import { getProfiles } from '../utils/profile-builder';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
 
@@ -247,43 +259,202 @@ const getEmbedExternalViewSchema = z.object({
     .optional(),
 });
 
+const embedScrapeCache = new Map<
+  string,
+  {
+    title: string;
+    description: string;
+    discoveredAtUri?: string;
+    expiresAt: number;
+  }
+>();
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
+    .trim();
+}
+
+function extractMetaTag(html: string, keys: string[]): string {
+  for (const key of keys) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re1 = new RegExp(
+      `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["']`,
+      'i'
+    );
+    const m1 = html.match(re1);
+    if (m1?.[1]) return decodeHtmlEntities(m1[1]);
+
+    const re2 = new RegExp(
+      `<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["']`,
+      'i'
+    );
+    const m2 = html.match(re2);
+    if (m2?.[1]) return decodeHtmlEntities(m2[1]);
+  }
+  return '';
+}
+
+async function scrapeExternalWebpage(urlStr: string): Promise<{
+  title: string;
+  description: string;
+  discoveredAtUri?: string;
+} | null> {
+  const now = Date.now();
+  const cached = embedScrapeCache.get(urlStr);
+  if (cached && cached.expiresAt > now) {
+    return cached;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const allowLoopback =
+    process.env.ALLOW_LOOPBACK_EMBED_SCRAPE === 'true' &&
+    isLoopbackHost(parsed.hostname);
+
+  if (!allowLoopback && !isUrlSafeToFetch(urlStr)) {
+    return null;
+  }
+
+  try {
+    const res = allowLoopback
+      ? await fetch(urlStr, {
+          headers: {
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+            'User-Agent': 'AuroraPrism-LinkCardBot/1.0 (+https://atproto.com)',
+          },
+          signal: AbortSignal.timeout(5000),
+        })
+      : await safeFetch(urlStr, {
+          headers: {
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+            'User-Agent': 'AuroraPrism-LinkCardBot/1.0 (+https://atproto.com)',
+          },
+        });
+
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('text/html') && !ct.includes('application/xhtml')) {
+      return null;
+    }
+
+    const rawBytes = Buffer.from(await res.arrayBuffer()).subarray(
+      0,
+      256 * 1024
+    );
+    const html = rawBytes.toString('utf8');
+
+    const ogTitle = extractMetaTag(html, ['og:title', 'twitter:title']);
+    const titleTagMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const fallbackTitle = titleTagMatch?.[1]
+      ? decodeHtmlEntities(titleTagMatch[1].replace(/\s+/g, ' '))
+      : '';
+    const title = ogTitle || fallbackTitle;
+    const description = extractMetaTag(html, [
+      'og:description',
+      'twitter:description',
+      'description',
+    ]);
+
+    const atLinkMatch =
+      html.match(
+        /<link[^>]+rel=["'](?:alternate|site\.standard\.document)["'][^>]+href=["'](at:\/\/[^"']+)["']/i
+      ) ||
+      html.match(
+        /<link[^>]+href=["'](at:\/\/[^"']+)["'][^>]+rel=["'](?:alternate|site\.standard\.document)["']/i
+      ) ||
+      html.match(
+        /<meta[^>]+(?:property|name)=["']atproto:record["'][^>]+content=["'](at:\/\/[^"']+)["']/i
+      );
+
+    if (!title && !atLinkMatch?.[1]) {
+      return null;
+    }
+
+    const entry = {
+      title: title || parsed.hostname,
+      description: description || '',
+      discoveredAtUri: atLinkMatch?.[1],
+      expiresAt: now + 15 * 60 * 1000,
+    };
+    if (embedScrapeCache.size > 500) {
+      const oldest = embedScrapeCache.keys().next().value;
+      if (oldest) embedScrapeCache.delete(oldest);
+    }
+    embedScrapeCache.set(urlStr, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export async function getEmbedExternalView(
   req: Request,
   res: Response
 ): Promise<void> {
   try {
     const params = getEmbedExternalViewSchema.parse(req.query);
-    const targetUri =
+    let targetUri =
       params.canonicalUri || params.uris?.find((u) => u.startsWith('at://'));
 
-    if (!targetUri) {
-      res.json({});
-      return;
+    const scraped = !targetUri ? await scrapeExternalWebpage(params.url) : null;
+    if (!targetUri && scraped?.discoveredAtUri) {
+      targetUri = scraped.discoveredAtUri;
     }
 
-    const generic = await storage.getGenericRecord(targetUri);
-    if (!generic) {
-      res.json({});
-      return;
+    if (targetUri) {
+      const generic = await storage.getGenericRecord(targetUri);
+      if (generic) {
+        const rec = generic.record as Record<string, unknown>;
+        const title =
+          (typeof rec.title === 'string' && rec.title) || scraped?.title || '';
+        const description =
+          (typeof rec.description === 'string' && rec.description) ||
+          scraped?.description ||
+          '';
+
+        if (title) {
+          res.json({
+            view: {
+              $type: 'app.bsky.embed.external#view',
+              external: {
+                uri: params.url,
+                title,
+                description,
+              },
+            },
+            associatedRefs: [{ uri: generic.uri, cid: generic.cid }],
+            associatedRecords: [rec],
+          });
+          return;
+        }
+      }
     }
 
-    const rec = generic.record as Record<string, unknown>;
-    const title = typeof rec.title === 'string' ? rec.title : '';
-    const description =
-      typeof rec.description === 'string' ? rec.description : '';
-
-    if (title) {
+    if (scraped && scraped.title) {
       res.json({
         view: {
           $type: 'app.bsky.embed.external#view',
           external: {
             uri: params.url,
-            title,
-            description,
+            title: scraped.title,
+            description: scraped.description,
           },
         },
-        associatedRefs: [{ uri: generic.uri, cid: generic.cid }],
-        associatedRecords: [rec],
       });
       return;
     }
@@ -403,6 +574,40 @@ export async function deleteDraft(req: Request, res: Response): Promise<void> {
 // app.bsky.contact.*
 // ============================================================================
 
+function normalizeE164Phone(raw: string): string | null {
+  const cleaned = raw.replace(/[\s().-]/g, '');
+  if (!/^\+[1-9]\d{6,14}$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function hashPhoneE164(phoneE164: string): string {
+  const pepper =
+    process.env.CONTACT_HASH_PEPPER ||
+    process.env.SESSION_SECRET ||
+    'aurora-prism-contact-pepper';
+  return crypto
+    .createHmac('sha256', pepper)
+    .update(`atproto-contact:${phoneE164}`)
+    .digest('hex');
+}
+
+function hashOtpCode(phoneHash: string, code: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${phoneHash}:${code.trim()}`)
+    .digest('hex');
+}
+
+function getContactJwtSecret(): string {
+  return (
+    process.env.CONTACT_IMPORT_JWT_SECRET ||
+    process.env.SESSION_SECRET ||
+    'aurora-prism-contact-jwt'
+  );
+}
+
 export async function getContactSyncStatus(
   req: Request,
   res: Response
@@ -410,7 +615,65 @@ export async function getContactSyncStatus(
   try {
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
-    res.json({});
+
+    const [latestVerification] = await db
+      .select()
+      .from(contactVerifications)
+      .where(
+        and(
+          eq(contactVerifications.userDid, userDid),
+          eq(contactVerifications.verified, true)
+        )
+      )
+      .orderBy(desc(contactVerifications.createdAt))
+      .limit(1);
+
+    const userMatches = await db
+      .select()
+      .from(contactMatches)
+      .where(
+        and(
+          eq(contactMatches.userDid, userDid),
+          eq(contactMatches.dismissed, false)
+        )
+      );
+
+    if (!latestVerification && userMatches.length === 0) {
+      res.json({});
+      return;
+    }
+
+    let unfollowedCount = 0;
+    if (userMatches.length > 0) {
+      const subjectDids = userMatches.map((m) => m.subjectDid);
+      const existingFollows = await db
+        .select({ followingDid: follows.followingDid })
+        .from(follows)
+        .where(
+          and(
+            eq(follows.followerDid, userDid),
+            inArray(follows.followingDid, subjectDids)
+          )
+        );
+      const followedSet = new Set(existingFollows.map((f) => f.followingDid));
+      unfollowedCount = userMatches.filter(
+        (m) => !followedSet.has(m.subjectDid)
+      ).length;
+    }
+
+    const syncedAt = (
+      userMatches[0]?.createdAt ||
+      latestVerification?.createdAt ||
+      new Date()
+    ).toISOString();
+
+    res.json({
+      syncStatus: {
+        $type: 'app.bsky.contact.defs#syncStatus',
+        syncedAt,
+        matchesCount: unfollowedCount,
+      },
+    });
   } catch (error) {
     handleError(res, error, 'getContactSyncStatus');
   }
@@ -421,14 +684,70 @@ export async function getContactMatches(
   res: Response
 ): Promise<void> {
   try {
-    z.object({
-      limit: z.coerce.number().int().min(1).max(100).default(50),
-      cursor: z.string().optional(),
-    }).parse(req.query);
+    const params = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(100).default(50),
+        cursor: z.string().optional(),
+      })
+      .parse(req.query);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
-    res.json({ matches: [] });
+    let cursorId = 0;
+    if (params.cursor) {
+      cursorId = Number(params.cursor);
+      if (!Number.isInteger(cursorId) || cursorId < 0) {
+        res.status(400).json({
+          error: 'InvalidCursor',
+          message: 'Invalid contact matches cursor',
+        });
+        return;
+      }
+    }
+
+    const rows = await db
+      .select()
+      .from(contactMatches)
+      .where(
+        and(
+          eq(contactMatches.userDid, userDid),
+          eq(contactMatches.dismissed, false),
+          gt(contactMatches.id, cursorId)
+        )
+      )
+      .orderBy(asc(contactMatches.id))
+      .limit(params.limit + 1);
+
+    const hasMore = rows.length > params.limit;
+    const pageRows = hasMore ? rows.slice(0, params.limit) : rows;
+    const subjectDids = pageRows.map((r) => r.subjectDid);
+
+    const detailedProfiles =
+      subjectDids.length > 0 ? await getProfiles(subjectDids, req) : [];
+
+    const matches = detailedProfiles.map((p: Record<string, unknown>) => ({
+      $type: 'app.bsky.actor.defs#profileView',
+      did: p.did,
+      handle: p.handle,
+      ...(p.displayName ? { displayName: p.displayName } : {}),
+      ...(p.description ? { description: p.description } : {}),
+      ...(p.avatar ? { avatar: p.avatar } : {}),
+      ...(p.associated ? { associated: p.associated } : {}),
+      ...(p.indexedAt ? { indexedAt: p.indexedAt } : {}),
+      ...(p.createdAt ? { createdAt: p.createdAt } : {}),
+      ...(p.viewer ? { viewer: p.viewer } : {}),
+      ...(Array.isArray(p.labels) ? { labels: p.labels } : {}),
+    }));
+
+    const nextCursor =
+      hasMore && pageRows.length > 0
+        ? String(pageRows[pageRows.length - 1].id)
+        : undefined;
+
+    res.json({
+      matches,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
+    });
   } catch (error) {
     handleError(res, error, 'getContactMatches');
   }
@@ -439,14 +758,191 @@ export async function importContacts(
   res: Response
 ): Promise<void> {
   try {
-    z.object({
-      token: z.string().min(1),
-      contacts: z.array(z.string()).min(1).max(1000),
-    }).parse(req.body);
+    const body = z
+      .object({
+        token: z.string().min(1),
+        contacts: z.array(z.string()).min(1).max(1000),
+      })
+      .parse(req.body);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
-    res.json({ matchesAndContactIndexes: [] });
+    let tokenPayload: { sub?: string; jti?: string; purpose?: string };
+    try {
+      tokenPayload = jwt.verify(body.token, getContactJwtSecret()) as {
+        sub?: string;
+        jti?: string;
+        purpose?: string;
+      };
+    } catch {
+      res.status(400).json({
+        error: 'InvalidToken',
+        message: 'Import token is invalid or expired',
+      });
+      return;
+    }
+
+    if (
+      tokenPayload.purpose !== 'contact-import' ||
+      tokenPayload.sub !== userDid ||
+      !tokenPayload.jti
+    ) {
+      res.status(400).json({
+        error: 'InvalidToken',
+        message: 'Import token subject mismatch',
+      });
+      return;
+    }
+
+    const consumed = await db
+      .update(contactVerifications)
+      .set({ importToken: null })
+      .where(
+        and(
+          eq(contactVerifications.userDid, userDid),
+          eq(contactVerifications.importToken, tokenPayload.jti),
+          eq(contactVerifications.verified, true)
+        )
+      )
+      .returning({ id: contactVerifications.id });
+
+    if (consumed.length === 0) {
+      res.status(400).json({
+        error: 'InvalidToken',
+        message: 'Import token has already been used or revoked',
+      });
+      return;
+    }
+
+    const hashToIndex = new Map<string, number>();
+    body.contacts.forEach((rawPhone, index) => {
+      const normalized = normalizeE164Phone(rawPhone);
+      if (normalized) {
+        const h = hashPhoneE164(normalized);
+        if (!hashToIndex.has(h)) {
+          hashToIndex.set(h, index);
+        }
+      }
+    });
+
+    if (hashToIndex.size === 0) {
+      res.json({ matchesAndContactIndexes: [] });
+      return;
+    }
+
+    const candidateUsers = await db
+      .select({
+        did: users.did,
+        verifiedPhoneHash: users.verifiedPhoneHash,
+      })
+      .from(users)
+      .where(
+        and(
+          inArray(users.verifiedPhoneHash, Array.from(hashToIndex.keys())),
+          ne(users.did, userDid),
+          eq(users.active, true)
+        )
+      );
+
+    if (candidateUsers.length === 0) {
+      res.json({ matchesAndContactIndexes: [] });
+      return;
+    }
+
+    const candidateDids = candidateUsers.map((u) => u.did);
+
+    const [blockRows, dismissedRows] = await Promise.all([
+      db
+        .select()
+        .from(blocks)
+        .where(
+          sql`(${blocks.blockerDid} = ${userDid} AND ${blocks.blockedDid} IN (${sql.join(
+            candidateDids.map((d) => sql`${d}`),
+            sql`, `
+          )})) OR (${blocks.blockedDid} = ${userDid} AND ${blocks.blockerDid} IN (${sql.join(
+            candidateDids.map((d) => sql`${d}`),
+            sql`, `
+          )}))`
+        ),
+      db
+        .select({ subjectDid: contactMatches.subjectDid })
+        .from(contactMatches)
+        .where(
+          and(
+            eq(contactMatches.userDid, userDid),
+            eq(contactMatches.dismissed, true)
+          )
+        ),
+    ]);
+
+    const excludedDids = new Set<string>(
+      dismissedRows.map((r) => r.subjectDid)
+    );
+    for (const b of blockRows) {
+      excludedDids.add(b.blockerDid === userDid ? b.blockedDid : b.blockerDid);
+    }
+
+    const matchedUsers = candidateUsers.filter((u) => !excludedDids.has(u.did));
+    if (matchedUsers.length === 0) {
+      res.json({ matchesAndContactIndexes: [] });
+      return;
+    }
+
+    for (const matched of matchedUsers) {
+      const contactIndex = matched.verifiedPhoneHash
+        ? (hashToIndex.get(matched.verifiedPhoneHash) ?? 0)
+        : 0;
+      await db
+        .insert(contactMatches)
+        .values({
+          userDid,
+          subjectDid: matched.did,
+          contactIndex,
+          dismissed: false,
+        })
+        .onConflictDoUpdate({
+          target: [contactMatches.userDid, contactMatches.subjectDid],
+          set: { contactIndex },
+        });
+    }
+
+    const detailed = await getProfiles(
+      matchedUsers.map((u) => u.did),
+      req
+    );
+    const profileByDid = new Map(
+      detailed.map((p: Record<string, unknown>) => [String(p.did), p])
+    );
+
+    const matchesAndContactIndexes = matchedUsers
+      .map((matched) => {
+        const p = profileByDid.get(matched.did);
+        if (!p) return null;
+        const contactIndex =
+          (matched.verifiedPhoneHash &&
+            hashToIndex.get(matched.verifiedPhoneHash)) ??
+          0;
+        return {
+          $type: 'app.bsky.contact.defs#matchAndContactIndex',
+          contactIndex,
+          match: {
+            $type: 'app.bsky.actor.defs#profileView',
+            did: p.did,
+            handle: p.handle,
+            ...(p.displayName ? { displayName: p.displayName } : {}),
+            ...(p.description ? { description: p.description } : {}),
+            ...(p.avatar ? { avatar: p.avatar } : {}),
+            ...(p.associated ? { associated: p.associated } : {}),
+            ...(p.indexedAt ? { indexedAt: p.indexedAt } : {}),
+            ...(p.createdAt ? { createdAt: p.createdAt } : {}),
+            ...(p.viewer ? { viewer: p.viewer } : {}),
+            ...(Array.isArray(p.labels) ? { labels: p.labels } : {}),
+          },
+        };
+      })
+      .filter(Boolean);
+
+    res.json({ matchesAndContactIndexes });
   } catch (error) {
     handleError(res, error, 'importContacts');
   }
@@ -457,9 +953,24 @@ export async function dismissContactMatch(
   res: Response
 ): Promise<void> {
   try {
-    z.object({ subject: z.string().startsWith('did:') }).parse(req.body);
+    const body = z
+      .object({ subject: z.string().startsWith('did:') })
+      .parse(req.body);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
+
+    await db
+      .insert(contactMatches)
+      .values({
+        userDid,
+        subjectDid: body.subject,
+        contactIndex: 0,
+        dismissed: true,
+      })
+      .onConflictDoUpdate({
+        target: [contactMatches.userDid, contactMatches.subjectDid],
+        set: { dismissed: true },
+      });
 
     res.json({});
   } catch (error) {
@@ -475,6 +986,17 @@ export async function removeContactData(
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
+    await Promise.all([
+      db
+        .update(users)
+        .set({ verifiedPhoneHash: null })
+        .where(eq(users.did, userDid)),
+      db.delete(contactMatches).where(eq(contactMatches.userDid, userDid)),
+      db
+        .delete(contactVerifications)
+        .where(eq(contactVerifications.userDid, userDid)),
+    ]);
+
     res.json({});
   } catch (error) {
     handleError(res, error, 'removeContactData');
@@ -486,12 +1008,25 @@ export async function sendContactNotification(
   res: Response
 ): Promise<void> {
   try {
-    z.object({
-      from: z.string().startsWith('did:'),
-      to: z.string().startsWith('did:'),
-    }).parse(req.body);
+    const body = z
+      .object({
+        from: z.string().startsWith('did:'),
+        to: z.string().startsWith('did:'),
+      })
+      .parse(req.body);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
+
+    if (body.from !== body.to) {
+      await storage.createNotification({
+        uri: `at://${body.from}/app.bsky.actor.profile/self#contact/${body.to}`,
+        recipientDid: body.to,
+        authorDid: body.from,
+        reason: 'contact-match',
+        isRead: false,
+        createdAt: new Date(),
+      });
+    }
 
     res.json({});
   } catch (error) {
@@ -508,12 +1043,45 @@ export async function startPhoneVerification(
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
-    if (!/^\+[1-9]\d{6,14}$/.test(body.phone)) {
+    const normalized = normalizeE164Phone(body.phone);
+    if (!normalized) {
       res.status(400).json({
         error: 'InvalidPhone',
         message: 'Phone number must be in E.164 format',
       });
       return;
+    }
+
+    const phoneHash = hashPhoneE164(normalized);
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const codeHash = hashOtpCode(phoneHash, otpCode);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await db.insert(contactVerifications).values({
+      userDid,
+      phoneHash,
+      codeHash,
+      verified: false,
+      expiresAt,
+    });
+
+    if (process.env.SMS_WEBHOOK_URL) {
+      await fetch(process.env.SMS_WEBHOOK_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.SMS_WEBHOOK_SECRET
+            ? { Authorization: `Bearer ${process.env.SMS_WEBHOOK_SECRET}` }
+            : {}),
+        },
+        body: JSON.stringify({
+          did: userDid,
+          phone: normalized,
+          code: otpCode,
+          expiresAt: expiresAt.toISOString(),
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
     }
 
     res.json({});
@@ -524,17 +1092,78 @@ export async function startPhoneVerification(
 
 export async function verifyPhone(req: Request, res: Response): Promise<void> {
   try {
-    z.object({
-      phone: z.string().min(4),
-      code: z.string().min(1),
-    }).parse(req.body);
+    const body = z
+      .object({
+        phone: z.string().min(4),
+        code: z.string().min(1),
+      })
+      .parse(req.body);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
-    res.status(400).json({
-      error: 'InvalidCode',
-      message: 'Verification code is invalid or expired',
-    });
+    const normalized = normalizeE164Phone(body.phone);
+    if (!normalized) {
+      res.status(400).json({
+        error: 'InvalidPhone',
+        message: 'Phone number must be in E.164 format',
+      });
+      return;
+    }
+
+    const phoneHash = hashPhoneE164(normalized);
+    const codeHash = hashOtpCode(phoneHash, body.code);
+
+    const [verification] = await db
+      .select()
+      .from(contactVerifications)
+      .where(
+        and(
+          eq(contactVerifications.userDid, userDid),
+          eq(contactVerifications.phoneHash, phoneHash),
+          eq(contactVerifications.codeHash, codeHash),
+          eq(contactVerifications.verified, false)
+        )
+      )
+      .orderBy(desc(contactVerifications.createdAt))
+      .limit(1);
+
+    if (!verification || verification.expiresAt.getTime() < Date.now()) {
+      res.status(400).json({
+        error: 'InvalidCode',
+        message: 'Verification code is invalid or expired',
+      });
+      return;
+    }
+
+    const jti = crypto.randomUUID();
+    await db
+      .update(contactVerifications)
+      .set({ verified: true, importToken: jti })
+      .where(eq(contactVerifications.id, verification.id));
+
+    await db
+      .insert(users)
+      .values({
+        did: userDid,
+        handle: 'handle.invalid',
+        verifiedPhoneHash: phoneHash,
+      })
+      .onConflictDoUpdate({
+        target: users.did,
+        set: { verifiedPhoneHash: phoneHash },
+      });
+
+    const token = jwt.sign(
+      {
+        sub: userDid,
+        purpose: 'contact-import',
+        jti,
+      },
+      getContactJwtSecret(),
+      { expiresIn: '15m' }
+    );
+
+    res.json({ token });
   } catch (error) {
     handleError(res, error, 'verifyPhone');
   }

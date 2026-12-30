@@ -248,6 +248,86 @@ class EventProcessor:
         except Exception as e:
             logger.debug(f"Error creating notification {uri}: {e}")
 
+    @staticmethod
+    def is_monotonic_rev(prev_rev: Optional[str], next_rev: Optional[str], allow_equal: bool = True) -> bool:
+        if not prev_rev or not next_rev:
+            return True
+        tid_re = re.compile(r"^[234567abcdefghijklmnopqrstuvwxyz]{13}$")
+        if not tid_re.match(prev_rev) or not tid_re.match(next_rev):
+            return True
+        return next_rev >= prev_rev if allow_equal else next_rev > prev_rev
+
+    async def evaluate_thread_gate_violation(
+        self,
+        conn: asyncpg.Connection,
+        root_uri: Optional[str],
+        reply_author_did: str,
+        reply_uri: Optional[str] = None,
+    ) -> bool:
+        if not root_uri:
+            return False
+        gate = await conn.fetchrow(
+            """
+            SELECT owner_did, allow_mentions, allow_following, allow_followers,
+                   allow_list_members, allow_list_uris, hidden_replies
+            FROM thread_gates
+            WHERE post_uri = $1
+            """,
+            root_uri,
+        )
+        if not gate:
+            return False
+        hidden_raw = gate["hidden_replies"]
+        hidden_list = json.loads(hidden_raw) if isinstance(hidden_raw, str) else (hidden_raw or [])
+        if reply_uri and isinstance(hidden_list, list) and reply_uri in hidden_list:
+            return True
+        if reply_author_did == gate["owner_did"]:
+            return False
+        if gate["allow_following"]:
+            ok = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM follows WHERE follower_did = $1 AND following_did = $2)",
+                gate["owner_did"],
+                reply_author_did,
+            )
+            if ok:
+                return False
+        if gate["allow_followers"]:
+            ok = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM follows WHERE follower_did = $1 AND following_did = $2)",
+                reply_author_did,
+                gate["owner_did"],
+            )
+            if ok:
+                return False
+        if gate["allow_mentions"]:
+            root_post = await conn.fetchrow(
+                "SELECT text, facets FROM posts WHERE uri = $1",
+                root_uri,
+            )
+            if root_post:
+                facets_val = root_post["facets"]
+                facets_list = json.loads(facets_val) if isinstance(facets_val, str) else (facets_val or [])
+                if isinstance(facets_list, list):
+                    for facet in facets_list:
+                        for feat in (facet.get("features") or []) if isinstance(facet, dict) else []:
+                            if isinstance(feat, dict) and feat.get("$type") == "app.bsky.richtext.facet#mention" and feat.get("did") == reply_author_did:
+                                return False
+                author_handle = await conn.fetchval("SELECT handle FROM users WHERE did = $1", reply_author_did)
+                if author_handle and author_handle != "handle.invalid" and f"@{author_handle.lower()}" in (root_post["text"] or "").lower():
+                    return False
+        if gate["allow_list_members"]:
+            uris_raw = gate["allow_list_uris"]
+            list_uris = json.loads(uris_raw) if isinstance(uris_raw, str) else (uris_raw or [])
+            if isinstance(list_uris, list) and list_uris:
+                ok = await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM list_items WHERE list_uri = ANY($1::varchar[]) AND subject_did = $2)",
+                    list_uris,
+                    reply_author_did,
+                )
+                if ok:
+                    return False
+        return True
+
     async def process_post(
         self,
         conn: asyncpg.Connection,
@@ -302,18 +382,26 @@ class EventProcessor:
                 root_uri = root.get('uri')
                 root_cid = root.get('cid')
 
+        violates_gate = (
+            await self.evaluate_thread_gate_violation(
+                conn, root_uri or parent_uri, author_did, uri
+            )
+            if (root_uri or parent_uri)
+            else False
+        )
+
         try:
             if is_update:
                 row = await conn.fetchrow(
                     """
                     INSERT INTO posts (
                         uri, cid, author_did, text, langs, parent_uri, parent_cid,
-                        root_uri, root_cid, embed, facets, tags, search_vector, created_at
+                        root_uri, root_cid, embed, facets, violates_thread_gate, tags, search_vector, created_at
                     )
                     VALUES (
                         $1, $2, $3, $4, $5::jsonb, $6, $7,
-                        $8, $9, $10::jsonb, $11::jsonb, $12::jsonb,
-                        to_tsvector('english', COALESCE($4, '')), $13
+                        $8, $9, $10::jsonb, $11::jsonb, $12, $13::jsonb,
+                        to_tsvector('english', COALESCE($4, '')), $14
                     )
                     ON CONFLICT (uri) DO UPDATE SET
                         cid = EXCLUDED.cid,
@@ -321,6 +409,7 @@ class EventProcessor:
                         langs = EXCLUDED.langs,
                         embed = EXCLUDED.embed,
                         facets = EXCLUDED.facets,
+                        violates_thread_gate = EXCLUDED.violates_thread_gate,
                         tags = EXCLUDED.tags,
                         search_vector = EXCLUDED.search_vector,
                         indexed_at = NOW()
@@ -337,6 +426,7 @@ class EventProcessor:
                     root_cid,
                     embed_json,
                     facets_json,
+                    violates_gate,
                     tags_json,
                     created_at,
                 )
@@ -346,12 +436,12 @@ class EventProcessor:
                     """
                     INSERT INTO posts (
                         uri, cid, author_did, text, langs, parent_uri, parent_cid,
-                        root_uri, root_cid, embed, facets, tags, search_vector, created_at
+                        root_uri, root_cid, embed, facets, violates_thread_gate, tags, search_vector, created_at
                     )
                     VALUES (
                         $1, $2, $3, $4, $5::jsonb, $6, $7,
-                        $8, $9, $10::jsonb, $11::jsonb, $12::jsonb,
-                        to_tsvector('english', COALESCE($4, '')), $13
+                        $8, $9, $10::jsonb, $11::jsonb, $12, $13::jsonb,
+                        to_tsvector('english', COALESCE($4, '')), $14
                     )
                     ON CONFLICT (uri) DO NOTHING
                     RETURNING uri
@@ -367,10 +457,40 @@ class EventProcessor:
                     root_cid,
                     embed_json,
                     facets_json,
+                    violates_gate,
                     tags_json,
                     created_at,
                 )
                 was_inserted = inserted_uri is not None
+
+            # Archive version snapshot for app.bsky.feed.getPostVersions
+            version_record: Dict[str, Any] = {
+                "$type": "app.bsky.feed.post",
+                "text": text,
+                "createdAt": created_at.isoformat() + "Z",
+            }
+            if langs is not None:
+                version_record["langs"] = langs
+            if tag_set:
+                version_record["tags"] = tag_set
+            if reply is not None:
+                version_record["reply"] = reply
+            if embed is not None:
+                version_record["embed"] = embed
+            if facets is not None:
+                version_record["facets"] = facets
+
+            await conn.execute(
+                """
+                INSERT INTO post_versions (post_uri, cid, record, created_at, indexed_at)
+                VALUES ($1, $2, $3::jsonb, $4, NOW())
+                ON CONFLICT (post_uri, cid) DO NOTHING
+                """,
+                uri,
+                cid,
+                json.dumps(version_record),
+                created_at,
+            )
 
             # Ensure post_aggregations row exists without resetting counts accumulated out-of-order
             await conn.execute(
@@ -962,6 +1082,20 @@ class EventProcessor:
                 "UPDATE posts SET has_thread_gate = true WHERE uri = $1",
                 post_uri,
             )
+            existing_replies = await conn.fetch(
+                "SELECT uri, author_did FROM posts WHERE root_uri = $1",
+                post_uri,
+            )
+            for rep in existing_replies:
+                v = await self.evaluate_thread_gate_violation(
+                    conn, post_uri, rep["author_did"], rep["uri"]
+                )
+                await conn.execute(
+                    "UPDATE posts SET violates_thread_gate = $1 WHERE uri = $2",
+                    v,
+                    rep["uri"],
+                )
+                await self.invalidate_post_hydration_cache(rep["uri"])
             await self.invalidate_post_hydration_cache(post_uri)
         except Exception as e:
             logger.error(f"Error processing threadgate {uri}: {e}")
@@ -1484,6 +1618,7 @@ class EventProcessor:
                 target_post_uri = uri.replace("/app.bsky.feed.threadgate/", "/app.bsky.feed.post/")
                 await conn.execute("DELETE FROM thread_gates WHERE post_uri = $1", target_post_uri)
                 await conn.execute("UPDATE posts SET has_thread_gate = false WHERE uri = $1", target_post_uri)
+                await conn.execute("UPDATE posts SET violates_thread_gate = false WHERE root_uri = $1", target_post_uri)
                 await self.invalidate_post_hydration_cache(target_post_uri)
 
             elif collection == "app.bsky.graph.listblock":
@@ -1513,11 +1648,28 @@ class EventProcessor:
         """Process a commit event from Redis"""
         repo = event_data.get('repo')
         ops = event_data.get('ops', [])
+        rev = event_data.get('rev')
 
         if not repo or not ops:
             return
 
         async with self.db.acquire() as conn:
+            if isinstance(rev, str) and rev:
+                prev_rev = await conn.fetchval(
+                    "SELECT repo_rev FROM users WHERE did = $1",
+                    repo,
+                )
+                if prev_rev and not self.is_monotonic_rev(prev_rev, rev, allow_equal=True):
+                    logger.warning(
+                        f"Skipping stale commit for {repo}: incoming rev {rev} < stored rev {prev_rev}"
+                    )
+                    return
+                await self.ensure_user(conn, repo)
+                await conn.execute(
+                    "UPDATE users SET repo_rev = $1 WHERE did = $2",
+                    rev,
+                    repo,
+                )
             for op in ops:
                 action = op.get('action')
                 path = op.get('path')
@@ -1724,10 +1876,15 @@ class EventProcessor:
     async def process_sync(self, event_data: Dict[str, Any]):
         """Process ATProto Sync v1.1 #sync event"""
         did = event_data.get('did')
+        rev = event_data.get('rev')
         if not did:
             return
         async with self.db.acquire() as conn:
             await self.ensure_user(conn, did)
+            if isinstance(rev, str) and rev:
+                prev_rev = await conn.fetchval("SELECT repo_rev FROM users WHERE did = $1", did)
+                if not prev_rev or self.is_monotonic_rev(prev_rev, rev, allow_equal=True):
+                    await conn.execute("UPDATE users SET repo_rev = $1 WHERE did = $2", rev, did)
 
 
 class RedisConsumerWorker:

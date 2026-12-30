@@ -561,7 +561,16 @@ export class ThreadAssembler {
     }
 
     // Convert to ThreadNodes and filter blocked/muted users and thread gate violations
+    const hiddenRepliesSet = new Set<string>(
+      Array.isArray(threadGateContext?.threadGate?.hiddenReplies)
+        ? threadGateContext.threadGate.hiddenReplies
+        : []
+    );
+
     const replyNodes: ThreadNode[] = replyResults
+      .filter(
+        (r) => !r.posts.violatesThreadGate && !hiddenRepliesSet.has(r.posts.uri)
+      )
       .map((r) => ({
         post: {
           uri: r.posts.uri,

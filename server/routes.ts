@@ -3,7 +3,6 @@ import type { DIDDocument } from './types/atproto';
 import { getErrorMessage, hasErrorStatus } from './utils/error-utils';
 import { createServer, type Server } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { Readable } from 'stream';
 import { cborEncode } from '@atproto/lex-cbor';
 import { concat } from 'uint8arrays';
 import {
@@ -57,6 +56,12 @@ import {
   deletionLimiter,
 } from './middleware/rate-limit';
 import { xrpcProxyMiddleware } from './middleware/xrpc-proxy';
+import { atprotoProxyMiddleware } from './middleware/atproto-proxy';
+import {
+  registerChatRoutes,
+  chatModEventsEmitter,
+} from './services/xrpc/services/chat-service';
+import { registerOzoneRoutes } from './services/xrpc/services/ozone-service';
 import { dataLoaderMiddleware } from './middleware/dataloader';
 
 export async function registerRoutes(app: Express): Promise<Server> {
@@ -576,6 +581,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
             type: 'BskyAppView',
             serviceEndpoint: origin,
           },
+          {
+            id: '#bsky_chat',
+            type: 'BskyChatService',
+            serviceEndpoint: origin,
+          },
+          {
+            id: '#atproto_labeler',
+            type: 'AtprotoLabeler',
+            serviceEndpoint: origin,
+          },
         ],
       };
 
@@ -624,97 +639,72 @@ export async function registerRoutes(app: Express): Promise<Server> {
           return res.status(400).type('text/plain').send('Invalid CID format');
         }
 
-        // Try fetching from Bluesky CDN first (fast path)
-        const cdnUrl = `https://cdn.bsky.app/img/${preset}/plain/${did}/${cid}@${format}`;
+        // 1. Check locally stored blobs first (uploaded images, video thumbnails, local PDS blobs)
+        const { imageProcessor } = await import('./services/image-processor');
+        const localBlob = await imageProcessor.getLocalBlob(did, cid);
+        let rawBuffer: Buffer | null = localBlob ? localBlob.buffer : null;
 
-        console.log('[BLOB_PROXY] Fetching from Bluesky CDN: %s', cdnUrl);
+        // 2. Otherwise fetch from Bluesky CDN or fallback to user's PDS getBlob
+        if (!rawBuffer) {
+          const cdnUrl = `https://cdn.bsky.app/img/${preset}/plain/${did}/${cid}@${format}`;
+          console.log('[BLOB_PROXY] Fetching from Bluesky CDN: %s', cdnUrl);
 
-        let response = await safeFetch(cdnUrl, {
-          headers: {
-            Accept: 'image/*,*/*',
-            'User-Agent': 'AT-Protocol-AppView/1.0',
-          },
-        });
+          let response = await safeFetch(cdnUrl, {
+            headers: {
+              Accept: 'image/*,*/*',
+              'User-Agent': 'AT-Protocol-AppView/1.0',
+            },
+          });
 
-        // If CDN returns 404, fallback to fetching from user's PDS
-        if (!response.ok && response.status === 404) {
-          console.log(
-            `[BLOB_PROXY] CDN returned 404, trying PDS fallback for ${did}`
-          );
+          if (!response.ok && response.status === 404) {
+            console.log(
+              `[BLOB_PROXY] CDN returned 404, trying PDS fallback for ${did}`
+            );
 
-          try {
-            // Resolve DID to PDS endpoint
-            const pdsEndpoint = await didResolver.resolveDIDToPDS(did);
-
-            if (pdsEndpoint) {
-              // Build safe URL to fetch blob from PDS
-              const blobUrl = buildSafeBlobUrl(pdsEndpoint, did, cid);
-
-              if (blobUrl && isUrlSafeToFetch(blobUrl)) {
-                console.log('[BLOB_PROXY] Fetching from PDS: %s', blobUrl);
-
-                const pdsResponse = await safeFetch(blobUrl, {
-                  headers: {
-                    Accept: 'image/*,*/*',
-                    'User-Agent': 'AT-Protocol-AppView/1.0',
-                  },
-                });
-
-                if (pdsResponse.ok) {
-                  console.log(`[BLOB_PROXY] Successfully fetched from PDS`);
-                  response = pdsResponse;
-                } else {
-                  console.warn(
-                    `[BLOB_PROXY] PDS also returned ${pdsResponse.status}`
-                  );
+            try {
+              const pdsEndpoint = await didResolver.resolveDIDToPDS(did);
+              if (pdsEndpoint) {
+                const blobUrl = buildSafeBlobUrl(pdsEndpoint, did, cid);
+                if (blobUrl && isUrlSafeToFetch(blobUrl)) {
+                  const pdsResponse = await safeFetch(blobUrl, {
+                    headers: {
+                      Accept: 'image/*,*/*',
+                      'User-Agent': 'AT-Protocol-AppView/1.0',
+                    },
+                  });
+                  if (pdsResponse.ok) {
+                    response = pdsResponse;
+                  }
                 }
-              } else {
-                console.warn(
-                  `[BLOB_PROXY] Failed to build safe blob URL for PDS: ${pdsEndpoint}`
-                );
               }
-            } else {
-              console.warn(
-                `[BLOB_PROXY] Could not resolve PDS endpoint for ${did}`
-              );
+            } catch (pdsError) {
+              console.error(`[BLOB_PROXY] PDS fallback error:`, pdsError);
             }
-          } catch (pdsError) {
-            console.error(`[BLOB_PROXY] PDS fallback error:`, pdsError);
-            // Continue with original CDN error
           }
+
+          if (!response.ok) {
+            return res
+              .status(response.status)
+              .type('text/plain')
+              .send(`Blob not found (returned ${response.status})`);
+          }
+
+          rawBuffer = Buffer.from(await response.arrayBuffer());
         }
 
-        if (!response.ok) {
-          console.error(
-            `[BLOB_PROXY] Final status ${response.status}: ${response.statusText}`
-          );
-          return res
-            .status(response.status)
-            .type('text/plain')
-            .send(`Blob not found (returned ${response.status})`);
-        }
+        // 3. Process through sharp: auto-orient, strip EXIF/GPS metadata, resize to preset, and transcode to @format
+        const cacheKey = `${preset}:${did}:${cid}@${format}`;
+        const processed = await imageProcessor.processImage(
+          rawBuffer,
+          preset,
+          format,
+          cacheKey
+        );
 
-        // Get content type from response or default to image/jpeg
-        const contentType =
-          response.headers.get('content-type') || 'image/jpeg';
-
-        // Stream the blob to the client with caching headers
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable'); // 1 year cache
+        res.setHeader('Content-Type', processed.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         res.setHeader('Access-Control-Allow-Origin', '*');
-
-        // Stream the response body
-        if (response.body && typeof response.body.tee === 'function') {
-          // Node.js 18+ has Readable.fromWeb for Web Streams
-          const nodeStream = Readable.fromWeb(
-            response.body as unknown as import('stream/web').ReadableStream<Uint8Array>
-          );
-          nodeStream.pipe(res);
-        } else {
-          // Fallback for environments without Web Streams support
-          const buffer = Buffer.from(await response.arrayBuffer());
-          res.send(buffer);
-        }
+        res.send(processed.buffer);
       } catch (error) {
         console.error('[BLOB_PROXY] Error:', error);
         const errorMessage =
@@ -3605,6 +3595,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // AT Protocol Service Proxying Middleware (`atproto-proxy: <did>#<service_id>`)
+  app.use(atprotoProxyMiddleware);
+
   // XRPC API Endpoints
   app.get(
     '/xrpc/app.bsky.feed.getTimeline',
@@ -3888,6 +3881,50 @@ export async function registerRoutes(app: Express): Promise<Server> {
     '/xrpc/app.bsky.video.getUploadLimits',
     xrpcOrchestrator.getUploadLimits.bind(xrpcOrchestrator)
   );
+  app.post(
+    '/xrpc/app.bsky.video.uploadVideo',
+    xrpcOrchestrator.uploadVideo.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.video.startUpload',
+    xrpcOrchestrator.startVideoUpload.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.video.uploadPart',
+    xrpcOrchestrator.uploadVideoPart.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.video.finishUpload',
+    xrpcOrchestrator.finishVideoUpload.bind(xrpcOrchestrator)
+  );
+  app.post(
+    '/xrpc/app.bsky.video.abortUpload',
+    xrpcOrchestrator.abortVideoUpload.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.video.getUploadStatus',
+    xrpcOrchestrator.getVideoUploadStatus.bind(xrpcOrchestrator)
+  );
+  app.get('/video/:did/:cid/:asset', async (req, res) => {
+    const { serveTranscodedVideoAsset } =
+      await import('./services/video-service');
+    return serveTranscodedVideoAsset(req, res);
+  });
+  app.get('/xrpc/com.atproto.sync.getBlob', async (req, res, next) => {
+    const did = typeof req.query.did === 'string' ? req.query.did : '';
+    const cid = typeof req.query.cid === 'string' ? req.query.cid : '';
+    if (!did || !cid) return next();
+    const { imageProcessor } = await import('./services/image-processor');
+    const localBlob = await imageProcessor.getLocalBlob(did, cid);
+    if (localBlob) {
+      res.setHeader('Content-Type', localBlob.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.send(localBlob.buffer);
+      return;
+    }
+    return next();
+  });
 
   // Bookmark endpoints
   app.post(
@@ -4010,6 +4047,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     '/xrpc/app.bsky.ageassurance.begin',
     xrpcOrchestrator.beginAgeAssurance.bind(xrpcOrchestrator)
   );
+  app.post('/api/ageassurance/webhook', async (req, res) => {
+    const { handleAgeAssuranceWebhook } =
+      await import('./services/xrpc/services/unspecced-service');
+    return handleAgeAssuranceWebhook(req, res);
+  });
 
   // Draft endpoints
   app.get(
@@ -4102,6 +4144,66 @@ export async function registerRoutes(app: Express): Promise<Server> {
     '/xrpc/app.bsky.unspecced.getSuggestedUsersForSeeMore',
     xrpcOrchestrator.getSuggestedUsersForSeeMore.bind(xrpcOrchestrator)
   );
+  app.get(
+    '/xrpc/app.bsky.unspecced.searchPostsSkeleton',
+    xrpcOrchestrator.searchPostsSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.searchActorsSkeleton',
+    xrpcOrchestrator.searchActorsSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.searchStarterPacksSkeleton',
+    xrpcOrchestrator.searchStarterPacksSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestionsSkeleton',
+    xrpcOrchestrator.getSuggestionsSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersSkeleton',
+    xrpcOrchestrator.getSuggestedUsersSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getOnboardingSuggestedUsersSkeleton',
+    xrpcOrchestrator.getOnboardingSuggestedUsersSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersForDiscoverSkeleton',
+    xrpcOrchestrator.getSuggestedUsersForDiscoverSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersForExploreSkeleton',
+    xrpcOrchestrator.getSuggestedUsersForExploreSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedUsersForSeeMoreSkeleton',
+    xrpcOrchestrator.getSuggestedUsersForSeeMoreSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedFeedsSkeleton',
+    xrpcOrchestrator.getSuggestedFeedsSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getSuggestedStarterPacksSkeleton',
+    xrpcOrchestrator.getSuggestedStarterPacksSkeleton.bind(xrpcOrchestrator)
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getOnboardingSuggestedStarterPacksSkeleton',
+    xrpcOrchestrator.getOnboardingSuggestedStarterPacksSkeleton.bind(
+      xrpcOrchestrator
+    )
+  );
+  app.get(
+    '/xrpc/app.bsky.unspecced.getTrendsSkeleton',
+    xrpcOrchestrator.getTrendsSkeleton.bind(xrpcOrchestrator)
+  );
+
+  // Built-in chat.bsky.* DM & Group Chat Service (49 HTTP endpoints + 1 WS stream)
+  registerChatRoutes(app);
+
+  // Built-in tools.ozone.* Moderation Protocol Service (85 endpoints)
+  registerOzoneRoutes(app);
 
   // XRPC Proxy Middleware - catch-all for unhandled authenticated requests
   app.use(xrpcProxyMiddleware);
@@ -5464,6 +5566,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
     perMessageDeflate: false, // Disable compression to avoid RSV1 frame errors
   });
 
+  const chatModWss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+  });
+
+  chatModEventsEmitter.on('modEvent', (evt: Record<string, unknown>) => {
+    const headerBytes = cborEncode({ op: 1, t: '#event' });
+    const bodyBytes = cborEncode(
+      evt as unknown as Parameters<typeof cborEncode>[0]
+    );
+    const frame = concat([headerBytes, bodyBytes]);
+    chatModWss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(frame, { binary: true });
+      }
+    });
+  });
+
   // Single HTTP Upgrade router dispatching to the matching WebSocketServer
   httpServer.on('upgrade', (request, socket, head) => {
     try {
@@ -5480,6 +5600,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       ) {
         labelWss.handleUpgrade(request, socket, head, (ws) => {
           labelWss.emit('connection', ws, request);
+        });
+      } else if (
+        parsedUrl.pathname === '/xrpc/chat.bsky.moderation.subscribeModEvents'
+      ) {
+        chatModWss.handleUpgrade(request, socket, head, (ws) => {
+          chatModWss.emit('connection', ws, request);
         });
       } else {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');

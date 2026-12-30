@@ -7,7 +7,7 @@
 import type { Request, Response } from 'express';
 import { storage } from '../../../storage';
 import { db } from '../../../db';
-import { posts } from '../../../../shared/schema';
+import { posts, threadGates } from '../../../../shared/schema';
 import { eq } from 'drizzle-orm';
 import { requireAuthDid, getAuthenticatedDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
@@ -24,6 +24,7 @@ import { getFeedSchema } from '../schemas/feed-generator-schemas';
 import { contentFilter } from '../../content-filter';
 import { feedAlgorithm } from '../../feed-algorithm';
 import { feedGeneratorClient } from '../../feed-generator-client';
+import { dataPlaneClient } from '../../../../data-plane/client';
 
 /**
  * Get authenticated user's timeline
@@ -45,7 +46,32 @@ export async function getTimeline(req: Request, res: Response): Promise<void> {
       `[TIMELINE_DEBUG] User ${userDid} is following ${followCount} accounts, has ${userPostCount} posts`
     );
 
-    let posts = await storage.getTimeline(userDid, params.limit, params.cursor);
+    let timelinePosts;
+    if (dataPlaneClient.isEnabled()) {
+      try {
+        const dpTimeline = await dataPlaneClient.getTimeline(userDid, {
+          limit: params.limit,
+          cursor: params.cursor,
+        });
+        if (Array.isArray(dpTimeline?.items)) {
+          res.setHeader('x-aurora-data-plane', 'hit');
+          const uris = dpTimeline.items.map((i) => i.postUri);
+          const fetched = uris.length > 0 ? await storage.getPosts(uris) : [];
+          const byUri = new Map(fetched.map((p) => [p.uri, p]));
+          timelinePosts = uris
+            .map((u) => byUri.get(u))
+            .filter((p): p is NonNullable<typeof p> => Boolean(p));
+        }
+      } catch (dpErr) {
+        console.warn(
+          '[getTimeline] Data-Plane fallback to direct storage:',
+          dpErr instanceof Error ? dpErr.message : dpErr
+        );
+      }
+    }
+    let posts =
+      timelinePosts ??
+      (await storage.getTimeline(userDid, params.limit, params.cursor));
 
     console.log(
       `[TIMELINE_DEBUG] Retrieved ${posts.length} posts for timeline`
@@ -159,13 +185,58 @@ export async function getAuthorFeed(
       }
     }
 
-    // Get feed items using the new feed system
-    const feedResult = await storage.getAuthorFeed(
-      authorDid,
-      params.limit,
-      params.cursor,
-      params.filter
-    );
+    // Get feed items using Data-Plane when enabled, falling back to storage
+    let dpFeedResult: {
+      items: Array<{
+        uri: string;
+        postUri: string;
+        cid: string;
+        type: string;
+      }>;
+      cursor?: string;
+    } | null = null;
+
+    if (dataPlaneClient.isEnabled()) {
+      try {
+        const dpFilter =
+          params.filter === 'posts_no_replies' ||
+          params.filter === 'posts_with_media' ||
+          params.filter === 'posts_with_replies'
+            ? params.filter
+            : 'posts_with_replies';
+        const dpFeed = await dataPlaneClient.getAuthorFeed(authorDid, {
+          filter: dpFilter,
+          limit: params.limit,
+          cursor: params.cursor,
+        });
+        if (Array.isArray(dpFeed?.items)) {
+          res.setHeader('x-aurora-data-plane', 'hit');
+          dpFeedResult = {
+            items: dpFeed.items.map((item) => ({
+              uri: item.uri,
+              postUri: item.postUri,
+              cid: item.post?.cid || '',
+              type: item.type,
+            })),
+            cursor: dpFeed.cursor,
+          };
+        }
+      } catch (dpErr) {
+        console.warn(
+          '[getAuthorFeed] Data-Plane fallback to direct storage:',
+          dpErr instanceof Error ? dpErr.message : dpErr
+        );
+      }
+    }
+
+    const feedResult =
+      dpFeedResult ??
+      (await storage.getAuthorFeed(
+        authorDid,
+        params.limit,
+        params.cursor,
+        params.filter
+      ));
 
     // Transform FeedItem[] to a workable structure
     interface TimelineItem {
@@ -328,7 +399,19 @@ export async function getPostThread(
     const viewerDid = await getAuthenticatedDid(req);
 
     const rootPost = allThreadPosts[0];
-    let replies = allThreadPosts.slice(1);
+    const rootUri = rootPost.rootUri || rootPost.uri;
+    const [rootGate] = await db
+      .select()
+      .from(threadGates)
+      .where(eq(threadGates.postUri, rootUri))
+      .limit(1);
+    const hiddenReplySet = new Set<string>(
+      Array.isArray(rootGate?.hiddenReplies) ? rootGate.hiddenReplies : []
+    );
+
+    let replies = allThreadPosts
+      .slice(1)
+      .filter((r) => !r.violatesThreadGate && !hiddenReplySet.has(r.uri));
 
     if (viewerDid) {
       const settings = await storage.getUserSettings(viewerDid);
@@ -577,17 +660,30 @@ export async function getPostThreadV2(
     let hasOtherReplies = false;
 
     // 3. Collect replies below anchor (depth will be positive)
+    const rootUri = anchorPost.rootUri || anchorPost.uri;
+    const [rootGate] = await db
+      .select()
+      .from(threadGates)
+      .where(eq(threadGates.postUri, rootUri))
+      .limit(1);
+    const hiddenReplySet = new Set<string>(
+      Array.isArray(rootGate?.hiddenReplies) ? rootGate.hiddenReplies : []
+    );
+
     if (depthLimit > 0) {
       // Get all posts in the thread
-      const rootUri = anchorPost.rootUri || anchorPost.uri;
       const allThreadPosts = await db
         .select()
         .from(posts)
         .where(eq(posts.rootUri, rootUri));
 
-      // Build parent-to-children map
+      // Build parent-to-children map, excluding threadgate-violating or hidden replies
       const replyMap = new Map<string, any[]>();
       for (const post of allThreadPosts) {
+        if (post.violatesThreadGate || hiddenReplySet.has(post.uri)) {
+          hasOtherReplies = true;
+          continue;
+        }
         if (post.parentUri) {
           const siblings = replyMap.get(post.parentUri) || [];
           siblings.push(post);
@@ -677,8 +773,69 @@ export async function getPostThreadOtherV2(
   res: Response
 ): Promise<void> {
   try {
-    const _params = getPostThreadOtherV2Schema.parse(req.query);
-    res.json({ thread: [] });
+    const params = getPostThreadOtherV2Schema.parse(req.query);
+    const viewerDid = await getAuthenticatedDid(req);
+
+    const anchorPost = await storage.getPost(params.anchor);
+    if (!anchorPost) {
+      res.json({ thread: [] });
+      return;
+    }
+
+    const rootUri = anchorPost.rootUri || anchorPost.uri;
+    const [rootGate] = await db
+      .select()
+      .from(threadGates)
+      .where(eq(threadGates.postUri, rootUri))
+      .limit(1);
+    const hiddenReplySet = new Set<string>(
+      Array.isArray(rootGate?.hiddenReplies) ? rootGate.hiddenReplies : []
+    );
+
+    const allThreadPosts = await db
+      .select()
+      .from(posts)
+      .where(eq(posts.rootUri, rootUri));
+
+    const hiddenPosts = allThreadPosts.filter(
+      (p) =>
+        p.parentUri === anchorPost.uri &&
+        (p.violatesThreadGate || hiddenReplySet.has(p.uri))
+    );
+
+    if (hiddenPosts.length === 0) {
+      res.json({ thread: [] });
+      return;
+    }
+
+    const serialized = await serializePosts(
+      hiddenPosts,
+      viewerDid || undefined,
+      req
+    );
+    const postsByUri = new Map(serialized.map((p: any) => [p.uri, p]));
+
+    const thread = hiddenPosts
+      .map((item) => {
+        const serializedPost = postsByUri.get(item.uri);
+        if (!serializedPost) return null;
+        return {
+          uri: item.uri,
+          depth: 1,
+          value: {
+            $type: 'app.bsky.unspecced.defs#threadItemPost',
+            post: serializedPost,
+            moreParents: false,
+            moreReplies: 0,
+            opThread: item.authorDid === anchorPost.authorDid,
+            hiddenByThreadgate: true,
+            mutedByViewer: false,
+          },
+        };
+      })
+      .filter(Boolean);
+
+    res.json({ thread });
   } catch (error) {
     handleError(res, error, 'getPostThreadOtherV2');
   }

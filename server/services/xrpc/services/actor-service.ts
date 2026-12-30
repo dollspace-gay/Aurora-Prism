@@ -4,6 +4,9 @@
  */
 
 import type { Request, Response } from 'express';
+import { desc, eq } from 'drizzle-orm';
+import { db } from '../../../db';
+import { feedInteractions } from '@shared/schema';
 import { storage } from '../../../storage';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
@@ -103,6 +106,59 @@ export async function getProfiles(req: Request, res: Response): Promise<void> {
   }
 }
 
+async function rankCandidateDidsByInteractions(
+  viewerDid: string,
+  candidateDids: string[]
+): Promise<string[]> {
+  if (candidateDids.length <= 1) return candidateDids;
+
+  const recent = await db
+    .select({
+      itemUri: feedInteractions.itemUri,
+      event: feedInteractions.event,
+    })
+    .from(feedInteractions)
+    .where(eq(feedInteractions.userDid, viewerDid))
+    .orderBy(desc(feedInteractions.createdAt))
+    .limit(200);
+
+  if (recent.length === 0) return candidateDids;
+
+  const authorScore = new Map<string, number>();
+  for (const row of recent) {
+    if (!row.itemUri.startsWith('at://')) continue;
+    const authorDid = row.itemUri.slice(5).split('/')[0];
+    if (!authorDid) continue;
+    const prev = authorScore.get(authorDid) || 0;
+    const ev = row.event;
+    let delta = 0;
+    if (ev.endsWith('#requestLess')) {
+      delta = -10;
+    } else if (
+      ev.endsWith('#requestMore') ||
+      ev.endsWith('#interactionLike') ||
+      ev.endsWith('#interactionRepost') ||
+      ev.endsWith('#interactionFollow') ||
+      ev.endsWith('#clickthroughAuthor')
+    ) {
+      delta = 4;
+    } else if (
+      ev.endsWith('#clickthroughItem') ||
+      ev.endsWith('#interactionQuote') ||
+      ev.endsWith('#interactionReply')
+    ) {
+      delta = 2;
+    }
+    authorScore.set(authorDid, prev + delta);
+  }
+
+  return [...candidateDids].sort((a, b) => {
+    const sa = authorScore.get(a) || 0;
+    const sb = authorScore.get(b) || 0;
+    return sb - sa;
+  });
+}
+
 /**
  * Get suggested actors to follow
  * GET /xrpc/app.bsky.actor.getSuggestions
@@ -123,8 +179,11 @@ export async function getSuggestions(
       params.cursor
     );
 
-    // Convert users to DIDs for profile hydration
-    const userDids = users.map((u) => u.did);
+    // Re-rank candidate DIDs using viewer's sendInteractions feedback signals
+    const userDids = await rankCandidateDidsByInteractions(
+      userDid,
+      users.map((u) => u.did)
+    );
 
     // Use the full _getProfiles helper to build complete profileView objects
     const actors = await buildProfiles(userDids, req);
@@ -213,15 +272,28 @@ export async function getSuggestedUsersUnspecced(
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
 
-    // TODO: Implement category-based filtering when params.category is provided
-    // For now, category parameter is accepted but not used
-    const { users } = await storage.getSuggestedUsers(userDid, params.limit);
+    const { users } = await storage.getSuggestedUsers(
+      userDid,
+      params.limit * 2
+    );
 
-    // Convert users to DIDs for profile hydration
-    const userDids = users.map((u) => u.did);
+    const categoryLower = params.category?.trim().toLowerCase();
+    const filteredUsers = categoryLower
+      ? users.filter((u) =>
+          `${u.displayName || ''} ${u.description || ''} ${u.handle || ''}`
+            .toLowerCase()
+            .includes(categoryLower)
+        )
+      : users;
 
-    // Use the full _getProfiles helper to build complete profileView objects
-    const actors = await buildProfiles(userDids, req);
+    const rankedDids = await rankCandidateDidsByInteractions(
+      userDid,
+      (filteredUsers.length > 0 ? filteredUsers : users)
+        .slice(0, params.limit)
+        .map((u) => u.did)
+    );
+
+    const actors = await buildProfiles(rankedDids, req);
 
     res.json({ actors });
   } catch (error) {

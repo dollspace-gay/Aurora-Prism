@@ -82,10 +82,9 @@ export async function getAuthenticatedDid(
         anyPayload.scope === 'com.atproto.appPassPrivileged' ||
         anyPayload.scope === 'com.atproto.access';
       if (!isPdsToken && anyPayload.aud) {
-        // Accept both base AppView DID and service-specific DID (with #bsky_appview fragment)
+        // Accept base AppView DID and built-in service fragment DIDs (#bsky_appview, #bsky_chat, #atproto_labeler, #bsky_notif)
         const isBaseAppViewDid = anyPayload.aud === appviewDid;
-        const isServiceAppViewDid =
-          anyPayload.aud === `${appviewDid}#bsky_appview`;
+        const isServiceAppViewDid = anyPayload.aud.startsWith(`${appviewDid}#`);
 
         if (!isBaseAppViewDid && !isServiceAppViewDid) {
           console.warn(

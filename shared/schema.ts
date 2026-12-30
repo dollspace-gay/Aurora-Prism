@@ -37,6 +37,8 @@ export const users = pgTable(
     pinnedPost: jsonb('pinned_post'), // {uri: string, cid: string} for pinned post
     active: boolean('active').default(true).notNull(),
     status: varchar('status', { length: 32 }), // takendown, suspended, deactivated, deleted, throttled, desynchronized
+    repoRev: varchar('repo_rev', { length: 64 }), // Monotonic Repo v3 TID revision watermark
+    verifiedPhoneHash: varchar('verified_phone_hash', { length: 128 }), // SHA-256 hash of verified E.164 phone for contact sync
     searchVector: tsvector('search_vector'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     indexedAt: timestamp('indexed_at').defaultNow().notNull(),
@@ -583,7 +585,7 @@ export const moderationReports = pgTable(
     id: serial('id').primaryKey(),
     subject: varchar('subject', { length: 512 }).notNull(), // URI or DID being reported
     subjectType: varchar('subject_type', { length: 32 }).notNull(), // post, account, message
-    reportType: varchar('report_type', { length: 64 }).notNull(), // spam, violation, misleading, sexual, rude, other
+    reportType: varchar('report_type', { length: 128 }).notNull(), // spam, violation, misleading, sexual, rude, other, or tools.ozone.report.defs#*
     reason: text('reason'), // Additional context from reporter
     reporterDid: varchar('reporter_did', { length: 255 }).notNull(), // DID of user submitting report
     status: varchar('status', { length: 32 }).default('pending').notNull(), // pending, under_review, resolved, dismissed
@@ -978,6 +980,497 @@ export const drafts = pgTable(
     ),
   })
 );
+
+// Post revision history table (app.bsky.feed.getPostVersions)
+export const postVersions = pgTable(
+  'post_versions',
+  {
+    id: serial('id').primaryKey(),
+    postUri: varchar('post_uri', { length: 512 }).notNull(),
+    cid: varchar('cid', { length: 255 }).notNull(),
+    record: jsonb('record').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    indexedAt: timestamp('indexed_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    postCidIdx: uniqueIndex('idx_post_versions_uri_cid').on(
+      table.postUri,
+      table.cid
+    ),
+    postIndexedIdx: index('idx_post_versions_uri_indexed').on(
+      table.postUri,
+      table.indexedAt.desc()
+    ),
+  })
+);
+
+// Video uploads & transcode metadata table (app.bsky.video.*)
+export const videoUploads = pgTable(
+  'video_uploads',
+  {
+    jobId: varchar('job_id', { length: 255 }).primaryKey(),
+    userDid: varchar('user_did', { length: 255 }).notNull(),
+    mimeType: varchar('mime_type', { length: 128 }).notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    partSizeBytes: integer('part_size_bytes').notNull(),
+    partCount: integer('part_count').notNull(),
+    receivedParts: jsonb('received_parts')
+      .$type<number[]>()
+      .default([])
+      .notNull(),
+    state: varchar('state', { length: 64 }).notNull(),
+    completedJobId: varchar('completed_job_id', { length: 255 }),
+    failureReason: text('failure_reason'),
+    outputCid: varchar('output_cid', { length: 255 }),
+    outputPath: text('output_path'),
+    thumbPath: text('thumb_path'),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    userIdx: index('idx_video_uploads_user').on(table.userDid),
+    outputCidIdx: index('idx_video_uploads_output_cid').on(table.outputCid),
+  })
+);
+
+// Contact phone verification sessions (app.bsky.contact.*)
+export const contactVerifications = pgTable(
+  'contact_verifications',
+  {
+    id: serial('id').primaryKey(),
+    userDid: varchar('user_did', { length: 255 }).notNull(),
+    phoneHash: varchar('phone_hash', { length: 128 }).notNull(),
+    codeHash: varchar('code_hash', { length: 128 }).notNull(),
+    importToken: varchar('import_token', { length: 255 }),
+    verified: boolean('verified').default(false).notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    userIdx: index('idx_contact_verifications_user').on(table.userDid),
+    tokenIdx: index('idx_contact_verifications_token').on(table.importToken),
+  })
+);
+
+// Contact matches & dismissals (app.bsky.contact.*)
+export const contactMatches = pgTable(
+  'contact_matches',
+  {
+    id: serial('id').primaryKey(),
+    userDid: varchar('user_did', { length: 255 }).notNull(),
+    subjectDid: varchar('subject_did', { length: 255 }).notNull(),
+    contactIndex: integer('contact_index').default(0).notNull(),
+    dismissed: boolean('dismissed').default(false).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    userSubjectIdx: uniqueIndex('idx_contact_matches_user_subject').on(
+      table.userDid,
+      table.subjectDid
+    ),
+    userIdx: index('idx_contact_matches_user').on(table.userDid),
+  })
+);
+
+// Age assurance persistent state (app.bsky.ageassurance.*)
+export const ageAssuranceStates = pgTable(
+  'age_assurance_states',
+  {
+    userDid: varchar('user_did', { length: 255 }).primaryKey(),
+    status: varchar('status', { length: 32 }).default('unknown').notNull(),
+    access: varchar('access', { length: 32 }).default('full').notNull(),
+    countryCode: varchar('country_code', { length: 16 }),
+    regionCode: varchar('region_code', { length: 32 }),
+    attemptId: varchar('attempt_id', { length: 128 }),
+    email: varchar('email', { length: 255 }),
+    lastInitiatedAt: timestamp('last_initiated_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    attemptIdx: index('idx_age_assurance_attempt').on(table.attemptId),
+  })
+);
+
+// Feed interaction feedback signals (app.bsky.feed.sendInteractions)
+export const feedInteractions = pgTable(
+  'feed_interactions',
+  {
+    id: serial('id').primaryKey(),
+    userDid: varchar('user_did', { length: 255 }).notNull(),
+    itemUri: varchar('item_uri', { length: 512 }).notNull(),
+    event: varchar('event', { length: 128 }).notNull(),
+    feedContext: text('feed_context'),
+    reqId: varchar('req_id', { length: 128 }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    userCreatedIdx: index('idx_feed_interactions_user_created').on(
+      table.userDid,
+      table.createdAt.desc()
+    ),
+    itemIdx: index('idx_feed_interactions_item').on(table.itemUri),
+  })
+);
+
+// ============================================================================
+// Built-in chat.bsky.* DM & Group Chat Tables
+// ============================================================================
+
+export const chatConvos = pgTable(
+  'chat_convos',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    rev: varchar('rev', { length: 64 }).notNull(),
+    kind: varchar('kind', { length: 16 }).default('direct').notNull(), // 'direct' | 'group'
+    name: varchar('name', { length: 255 }),
+    description: text('description'),
+    avatar: text('avatar'),
+    creatorDid: varchar('creator_did', { length: 255 }).notNull(),
+    locked: boolean('locked').default(false).notNull(),
+    lockedPermanently: boolean('locked_permanently').default(false).notNull(),
+    joinLinkCode: varchar('join_link_code', { length: 64 }),
+    joinLinkEnabled: boolean('join_link_enabled').default(false).notNull(),
+    joinLinkRequireApproval: boolean('join_link_require_approval')
+      .default(false)
+      .notNull(),
+    joinLinkRule: varchar('join_link_rule', { length: 32 })
+      .default('anyone')
+      .notNull(),
+    joinLinkCreatedAt: timestamp('join_link_created_at'),
+    lastMessageId: varchar('last_message_id', { length: 64 }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    joinCodeIdx: index('idx_chat_convos_join_code').on(table.joinLinkCode),
+    updatedIdx: index('idx_chat_convos_updated').on(table.updatedAt.desc()),
+  })
+);
+
+export const chatMembers = pgTable(
+  'chat_members',
+  {
+    id: serial('id').primaryKey(),
+    convoId: varchar('convo_id', { length: 64 }).notNull(),
+    memberDid: varchar('member_did', { length: 255 }).notNull(),
+    status: varchar('status', { length: 24 }).default('accepted').notNull(), // 'accepted' | 'request' | 'left'
+    role: varchar('role', { length: 24 }).default('standard').notNull(), // 'owner' | 'standard'
+    addedByDid: varchar('added_by_did', { length: 255 }),
+    muted: boolean('muted').default(false).notNull(),
+    lastReadRev: varchar('last_read_rev', { length: 64 }),
+    unreadCount: integer('unread_count').default(0).notNull(),
+    joinedAt: timestamp('joined_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    convoMemberIdx: uniqueIndex('idx_chat_members_convo_member').on(
+      table.convoId,
+      table.memberDid
+    ),
+    memberIdx: index('idx_chat_members_member').on(table.memberDid),
+  })
+);
+
+export const chatMessages = pgTable(
+  'chat_messages',
+  {
+    id: varchar('id', { length: 64 }).primaryKey(),
+    convoId: varchar('convo_id', { length: 64 }).notNull(),
+    rev: varchar('rev', { length: 64 }).notNull(),
+    senderDid: varchar('sender_did', { length: 255 }).notNull(),
+    text: text('text').notNull(),
+    facets: jsonb('facets'),
+    embed: jsonb('embed'),
+    replyToId: varchar('reply_to_id', { length: 64 }),
+    systemData: jsonb('system_data'),
+    deletedForDids: jsonb('deleted_for_dids')
+      .$type<string[]>()
+      .default([])
+      .notNull(),
+    deletedGlobal: boolean('deleted_global').default(false).notNull(),
+    sentAt: timestamp('sent_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    convoSentIdx: index('idx_chat_messages_convo_sent').on(
+      table.convoId,
+      table.id.desc()
+    ),
+  })
+);
+
+export const chatReactions = pgTable(
+  'chat_reactions',
+  {
+    id: serial('id').primaryKey(),
+    convoId: varchar('convo_id', { length: 64 }).notNull(),
+    messageId: varchar('message_id', { length: 64 }).notNull(),
+    senderDid: varchar('sender_did', { length: 255 }).notNull(),
+    value: varchar('value', { length: 64 }).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    msgSenderValIdx: uniqueIndex('idx_chat_reactions_unique').on(
+      table.messageId,
+      table.senderDid,
+      table.value
+    ),
+    msgIdx: index('idx_chat_reactions_msg').on(table.messageId),
+  })
+);
+
+export const chatJoinRequests = pgTable(
+  'chat_join_requests',
+  {
+    id: serial('id').primaryKey(),
+    convoId: varchar('convo_id', { length: 64 }).notNull(),
+    requesterDid: varchar('requester_did', { length: 255 }).notNull(),
+    status: varchar('status', { length: 24 }).default('pending').notNull(), // 'pending' | 'approved' | 'rejected' | 'withdrawn'
+    readByOwner: boolean('read_by_owner').default(false).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    convoReqIdx: uniqueIndex('idx_chat_join_req_unique').on(
+      table.convoId,
+      table.requesterDid
+    ),
+  })
+);
+
+export const chatEvents = pgTable(
+  'chat_events',
+  {
+    id: serial('id').primaryKey(),
+    rev: varchar('rev', { length: 64 }).notNull(),
+    convoId: varchar('convo_id', { length: 64 }).notNull(),
+    targetDid: varchar('target_did', { length: 255 }),
+    eventType: varchar('event_type', { length: 64 }).notNull(),
+    payload: jsonb('payload').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    revIdx: index('idx_chat_events_rev').on(table.rev),
+    convoIdx: index('idx_chat_events_convo').on(table.convoId),
+  })
+);
+
+export const chatActorState = pgTable('chat_actor_state', {
+  did: varchar('did', { length: 255 }).primaryKey(),
+  chatDisabled: boolean('chat_disabled').default(false).notNull(),
+  notificationInclude: varchar('notification_include', { length: 32 })
+    .default('all')
+    .notNull(),
+  notificationPush: boolean('notification_push').default(true).notNull(),
+  requestInclude: varchar('request_include', { length: 32 })
+    .default('all')
+    .notNull(),
+  requestPush: boolean('request_push').default(true).notNull(),
+  deleted: boolean('deleted').default(false).notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// ============================================================================
+// Built-in tools.ozone.* Moderation Service Tables
+// ============================================================================
+
+export const ozoneEvents = pgTable(
+  'ozone_events',
+  {
+    id: serial('id').primaryKey(),
+    subjectUri: varchar('subject_uri', { length: 512 }),
+    subjectDid: varchar('subject_did', { length: 255 }),
+    subjectCid: varchar('subject_cid', { length: 255 }),
+    createdBy: varchar('created_by', { length: 255 }).notNull(),
+    eventType: varchar('event_type', { length: 128 }).notNull(),
+    event: jsonb('event').notNull(),
+    subject: jsonb('subject').notNull(),
+    subjectBlobCids: jsonb('subject_blob_cids')
+      .$type<string[]>()
+      .default([])
+      .notNull(),
+    creatorHandle: varchar('creator_handle', { length: 255 }),
+    subjectHandle: varchar('subject_handle', { length: 255 }),
+    modTool: jsonb('mod_tool'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    subjectDidIdx: index('idx_ozone_events_subject_did').on(table.subjectDid),
+    subjectUriIdx: index('idx_ozone_events_subject_uri').on(table.subjectUri),
+    createdIdx: index('idx_ozone_events_created').on(table.createdAt.desc()),
+  })
+);
+
+export const ozoneStatuses = pgTable(
+  'ozone_statuses',
+  {
+    id: serial('id').primaryKey(),
+    subjectKey: varchar('subject_key', { length: 512 }).notNull(),
+    subjectDid: varchar('subject_did', { length: 255 }).notNull(),
+    subjectUri: varchar('subject_uri', { length: 512 }),
+    subjectCid: varchar('subject_cid', { length: 255 }),
+    reviewState: varchar('review_state', { length: 128 })
+      .default('tools.ozone.moderation.defs#reviewOpen')
+      .notNull(),
+    takendown: boolean('takendown').default(false).notNull(),
+    appealed: boolean('appealed').default(false).notNull(),
+    comment: text('comment'),
+    tags: jsonb('tags').$type<string[]>().default([]).notNull(),
+    muteUntil: timestamp('mute_until'),
+    muteReportingUntil: timestamp('mute_reporting_until'),
+    suspendUntil: timestamp('suspend_until'),
+    priorityScore: integer('priority_score').default(0).notNull(),
+    assignedTo: varchar('assigned_to', { length: 255 }),
+    queueName: varchar('queue_name', { length: 128 }),
+    lastReviewedBy: varchar('last_reviewed_by', { length: 255 }),
+    lastReviewedAt: timestamp('last_reviewed_at'),
+    lastReportedAt: timestamp('last_reported_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    subjectKeyIdx: uniqueIndex('idx_ozone_statuses_key').on(table.subjectKey),
+    reviewIdx: index('idx_ozone_statuses_review').on(table.reviewState),
+  })
+);
+
+export const ozoneTeamMembers = pgTable('ozone_team_members', {
+  did: varchar('did', { length: 255 }).primaryKey(),
+  role: varchar('role', { length: 128 })
+    .default('tools.ozone.team.defs#roleModerator')
+    .notNull(),
+  disabled: boolean('disabled').default(false).notNull(),
+  lastUpdatedBy: varchar('last_updated_by', { length: 255 }).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const ozoneSets = pgTable('ozone_sets', {
+  name: varchar('name', { length: 255 }).primaryKey(),
+  description: text('description'),
+  values: jsonb('values').$type<string[]>().default([]).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const ozoneSettings = pgTable(
+  'ozone_settings',
+  {
+    id: serial('id').primaryKey(),
+    key: varchar('key', { length: 255 }).notNull(),
+    scope: varchar('scope', { length: 32 }).notNull(), // 'instance' | 'personal'
+    did: varchar('did', { length: 255 }).notNull(),
+    value: jsonb('value').notNull(),
+    description: text('description'),
+    managerRole: varchar('manager_role', { length: 128 }),
+    createdBy: varchar('created_by', { length: 255 }).notNull(),
+    lastUpdatedBy: varchar('last_updated_by', { length: 255 }).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    keyScopeDidIdx: uniqueIndex('idx_ozone_settings_unique').on(
+      table.key,
+      table.scope,
+      table.did
+    ),
+  })
+);
+
+export const ozoneTemplates = pgTable('ozone_templates', {
+  id: serial('id').primaryKey(),
+  name: varchar('name', { length: 255 }).notNull(),
+  contentMarkdown: text('content_markdown').notNull(),
+  subject: text('subject'),
+  lang: varchar('lang', { length: 16 }),
+  disabled: boolean('disabled').default(false).notNull(),
+  lastUpdatedBy: varchar('last_updated_by', { length: 255 }).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const ozoneSafelinks = pgTable(
+  'ozone_safelinks',
+  {
+    id: serial('id').primaryKey(),
+    url: text('url').notNull(),
+    pattern: varchar('pattern', { length: 64 }).notNull(),
+    action: varchar('action', { length: 64 }).notNull(),
+    reason: varchar('reason', { length: 64 }).notNull(),
+    comment: text('comment'),
+    createdBy: varchar('created_by', { length: 255 }).notNull(),
+    active: boolean('active').default(true).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    urlPatternIdx: uniqueIndex('idx_ozone_safelinks_url_pattern').on(
+      table.url,
+      table.pattern
+    ),
+  })
+);
+
+export const ozoneSafelinkEvents = pgTable('ozone_safelink_events', {
+  id: serial('id').primaryKey(),
+  eventType: varchar('event_type', { length: 64 }).notNull(),
+  url: text('url').notNull(),
+  pattern: varchar('pattern', { length: 64 }).notNull(),
+  action: varchar('action', { length: 64 }).notNull(),
+  reason: varchar('reason', { length: 64 }).notNull(),
+  comment: text('comment'),
+  createdBy: varchar('created_by', { length: 255 }).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const ozoneQueues = pgTable('ozone_queues', {
+  id: serial('id').primaryKey(),
+  name: varchar('name', { length: 128 }).notNull(),
+  description: text('description'),
+  enabled: boolean('enabled').default(true).notNull(),
+  createdBy: varchar('created_by', { length: 255 }).notNull(),
+  moderators: jsonb('moderators').$type<string[]>().default([]).notNull(),
+  routingRules: jsonb('routing_rules').default({}).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const ozoneScheduledActions = pgTable('ozone_scheduled_actions', {
+  id: serial('id').primaryKey(),
+  action: varchar('action', { length: 64 }).default('takedown').notNull(),
+  did: varchar('did', { length: 255 }).notNull(),
+  eventData: jsonb('event_data').default({}).notNull(),
+  executeAt: timestamp('execute_at'),
+  executeAfter: timestamp('execute_after'),
+  executeUntil: timestamp('execute_until'),
+  createdBy: varchar('created_by', { length: 255 }).notNull(),
+  status: varchar('status', { length: 32 }).default('pending').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const ozoneReportActivities = pgTable('ozone_report_activities', {
+  id: serial('id').primaryKey(),
+  reportId: integer('report_id').notNull(),
+  activity: jsonb('activity').notNull(),
+  internalNote: text('internal_note'),
+  publicNote: text('public_note'),
+  meta: jsonb('meta'),
+  isAutomated: boolean('is_automated').default(false).notNull(),
+  createdBy: varchar('created_by', { length: 255 }).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const ozoneVerifications = pgTable('ozone_verifications', {
+  uri: varchar('uri', { length: 512 }).primaryKey(),
+  issuer: varchar('issuer', { length: 255 }).notNull(),
+  subject: varchar('subject', { length: 255 }).notNull(),
+  handle: varchar('handle', { length: 255 }).notNull(),
+  displayName: varchar('display_name', { length: 255 }).notNull(),
+  revokeReason: text('revoke_reason'),
+  revokedAt: timestamp('revoked_at'),
+  revokedBy: varchar('revoked_by', { length: 255 }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
 
 // Relations
 export const usersRelations = relations(users, ({ many }) => ({
@@ -1383,3 +1876,9 @@ export type PostGate = typeof postGates.$inferSelect;
 export type InsertPostGate = typeof postGates.$inferInsert;
 export type DraftRecord = typeof drafts.$inferSelect;
 export type InsertDraftRecord = typeof drafts.$inferInsert;
+export type PostVersion = typeof postVersions.$inferSelect;
+export type InsertPostVersion = typeof postVersions.$inferInsert;
+export type VideoUpload = typeof videoUploads.$inferSelect;
+export type InsertVideoUpload = typeof videoUploads.$inferInsert;
+export type AgeAssuranceStateRow = typeof ageAssuranceStates.$inferSelect;
+export type FeedInteraction = typeof feedInteractions.$inferSelect;

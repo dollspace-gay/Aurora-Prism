@@ -230,12 +230,12 @@ export class AuthService {
           return null;
         }
       }
-      // Check for AT Protocol service auth token format (iss field with DID, lxm field present)
+      // Check for AT Protocol service auth token format (iss field with DID, lxm or aud field present)
       else if (
         iss &&
         typeof iss === 'string' &&
         iss.startsWith('did:') &&
-        lxm
+        (lxm || aud)
       ) {
         userDid = iss;
         signingDid = iss; // Token signed by user's DID

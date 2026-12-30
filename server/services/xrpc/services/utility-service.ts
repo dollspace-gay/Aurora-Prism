@@ -4,15 +4,18 @@
  */
 
 import type { Request, Response } from 'express';
+import { db } from '../../../db';
+import { feedInteractions } from '@shared/schema';
 import { storage } from '../../../storage';
 import { labelService } from '../../label';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
 import {
   getLabelerServicesSchema,
-  getJobStatusSchema,
   sendInteractionsSchema,
 } from '../schemas/utility-schemas';
+import * as videoService from '../../video-service';
+
 import { getProfiles } from '../utils/profile-builder';
 
 /**
@@ -140,32 +143,7 @@ export async function getServices(req: Request, res: Response): Promise<void> {
  * GET /xrpc/app.bsky.video.getJobStatus
  */
 export async function getJobStatus(req: Request, res: Response): Promise<void> {
-  try {
-    const params = getJobStatusSchema.parse(req.query);
-    const job = await storage.getVideoJob(params.jobId);
-    if (job) {
-      res.json({
-        jobStatus: {
-          jobId: job.jobId,
-          did: job.userDid,
-          state: job.state,
-          progress: job.progress,
-          ...(job.blobRef ? { blob: job.blobRef } : {}),
-          ...(job.error ? { error: job.error } : {}),
-        },
-      });
-      return;
-    }
-
-    res.status(501).json({
-      error: 'NotImplemented',
-      message:
-        'This endpoint is for video processing services, not AppView. ' +
-        'Please use a video service endpoint (e.g., video.bsky.app) directly or via PDS proxy with service auth.',
-    });
-  } catch (error) {
-    handleError(res, error, 'getJobStatus');
-  }
+  return videoService.getJobStatus(req, res);
 }
 
 /**
@@ -176,19 +154,7 @@ export async function getUploadLimits(
   req: Request,
   res: Response
 ): Promise<void> {
-  try {
-    const userDid = await requireAuthDid(req, res);
-    if (!userDid) return;
-
-    res.status(501).json({
-      error: 'NotImplemented',
-      message:
-        'This endpoint is for video processing services, not AppView. ' +
-        'Please use a video service endpoint (e.g., video.bsky.app) directly or via PDS proxy with service auth.',
-    });
-  } catch (error) {
-    handleError(res, error, 'getUploadLimits');
-  }
+  return videoService.getUploadLimits(req, res);
 }
 
 /**
@@ -203,6 +169,20 @@ export async function sendInteractions(
     const body = sendInteractionsSchema.parse(req.body);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
+
+    const rowsToInsert = body.interactions
+      .filter((item) => typeof item.item === 'string' && item.item.length > 0)
+      .map((item) => ({
+        userDid,
+        itemUri: item.item!,
+        event: item.event || 'app.bsky.feed.defs#interactionSeen',
+        feedContext: item.feedContext || null,
+        reqId: item.reqId || null,
+      }));
+
+    if (rowsToInsert.length > 0) {
+      await db.insert(feedInteractions).values(rowsToInsert);
+    }
 
     const { metricsService } = await import('../../metrics');
     for (const _ of body.interactions) {

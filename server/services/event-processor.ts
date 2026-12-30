@@ -48,17 +48,22 @@ import {
   threadGates,
   postGates,
   posts,
+  postVersions,
   postAggregations,
   likes,
   postViewerStates,
   reposts,
   feedItems,
+  follows,
+  listItems,
+  users,
 } from '@shared/schema';
 import { CID } from 'multiformats/cid';
 import * as Digest from 'multiformats/hashes/digest';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { withTransaction } from '../transaction-utils';
 import { optimizedHydrator } from './hydration/index';
+import { commitVerifier } from './commit-verifier';
 
 import { BoundedArrayMap, BoundedMap } from '../bounded-map';
 import { Semaphore } from '../semaphore';
@@ -1134,13 +1139,42 @@ export class EventProcessor {
   }
 
   async processCommit(event: any) {
-    const { repo, ops } = event;
+    const { repo, ops, rev, seq, time } = event;
 
     // Validate repo DID format before processing any operations
     if (!isValidDID(repo)) {
       smartConsole.warn('[EVENT_PROCESSOR] Invalid repo DID format: %s', repo);
       return;
     }
+
+    // Enforce per-repo Repo v3 TID revision monotonicity when rev is provided
+    if (typeof rev === 'string' && rev.length > 0) {
+      const existingRepoUser = await this.storage.getUser(repo);
+      const prevRev = (
+        existingRepoUser as { repoRev?: string | null } | undefined
+      )?.repoRev;
+      if (prevRev && !commitVerifier.isMonotonicRev(prevRev, rev, true)) {
+        smartConsole.warn(
+          '[EVENT_PROCESSOR] Rejecting stale/replayed commit for %s: incoming rev %s < stored rev %s',
+          repo,
+          rev,
+          prevRev
+        );
+        return;
+      }
+      if (existingRepoUser && prevRev !== rev) {
+        await db.update(users).set({ repoRev: rev }).where(eq(users.did, repo));
+      }
+    }
+
+    const commitMetadata = {
+      rev: typeof rev === 'string' ? rev : undefined,
+      seq:
+        typeof seq === 'string' || typeof seq === 'number'
+          ? String(seq)
+          : undefined,
+      time: typeof time === 'string' ? this.safeDate(time) : undefined,
+    };
 
     for (const op of ops) {
       const { action, path, cid } = op;
@@ -1172,7 +1206,14 @@ export class EventProcessor {
 
           switch (recordType) {
             case 'app.bsky.feed.post':
-              await this.processPost(uri, cid, repo, record, action);
+              await this.processPost(
+                uri,
+                cid,
+                repo,
+                record,
+                action,
+                commitMetadata
+              );
               break;
             case 'app.bsky.feed.like':
               await this.processLike(repo, op);
@@ -1351,9 +1392,121 @@ export class EventProcessor {
   async processSync(event: any) {
     const { did, rev, seq } = event || {};
     if (!did) return;
+    await this.ensureUser(did);
+    if (typeof rev === 'string' && rev.length > 0) {
+      const existing = await this.storage.getUser(did);
+      const prevRev = (existing as { repoRev?: string | null } | undefined)
+        ?.repoRev;
+      if (!prevRev || commitVerifier.isMonotonicRev(prevRev, rev, true)) {
+        await db.update(users).set({ repoRev: rev }).where(eq(users.did, did));
+      }
+    }
     smartConsole.log(
       `[SYNC] Processed Sync v1.1 state frame for ${did} (rev: ${rev || 'unknown'}, seq: ${seq || 'n/a'})`
     );
+  }
+
+  /**
+   * Evaluate whether a reply author violates the root post's threadgate rules.
+   */
+  private async evaluateThreadGateViolation(
+    rootUri: string | undefined,
+    replyAuthorDid: string,
+    replyUri?: string
+  ): Promise<boolean> {
+    if (!rootUri) return false;
+
+    const [gate] = await db
+      .select()
+      .from(threadGates)
+      .where(eq(threadGates.postUri, rootUri))
+      .limit(1);
+
+    if (!gate) return false;
+    if (
+      replyUri &&
+      Array.isArray(gate.hiddenReplies) &&
+      gate.hiddenReplies.includes(replyUri)
+    ) {
+      return true;
+    }
+    if (replyAuthorDid === gate.ownerDid) return false;
+
+    if (gate.allowFollowing) {
+      const [followRow] = await db
+        .select({ uri: follows.uri })
+        .from(follows)
+        .where(
+          and(
+            eq(follows.followerDid, gate.ownerDid),
+            eq(follows.followingDid, replyAuthorDid)
+          )
+        )
+        .limit(1);
+      if (followRow) return false;
+    }
+
+    if (gate.allowFollowers) {
+      const [followerRow] = await db
+        .select({ uri: follows.uri })
+        .from(follows)
+        .where(
+          and(
+            eq(follows.followerDid, replyAuthorDid),
+            eq(follows.followingDid, gate.ownerDid)
+          )
+        )
+        .limit(1);
+      if (followerRow) return false;
+    }
+
+    if (gate.allowMentions) {
+      const rootPost = await this.storage.getPost(rootUri);
+      if (rootPost) {
+        const rawFacets = Array.isArray(rootPost.facets) ? rootPost.facets : [];
+        const facetMentioned = rawFacets.some(
+          (facet: any) =>
+            Array.isArray(facet?.features) &&
+            facet.features.some(
+              (f: any) =>
+                f?.$type === 'app.bsky.richtext.facet#mention' &&
+                f?.did === replyAuthorDid
+            )
+        );
+        if (facetMentioned) return false;
+
+        const replyAuthor = await this.storage.getUser(replyAuthorDid);
+        if (
+          replyAuthor?.handle &&
+          replyAuthor.handle !== 'handle.invalid' &&
+          rootPost.text
+            .toLowerCase()
+            .includes(`@${replyAuthor.handle.toLowerCase()}`)
+        ) {
+          return false;
+        }
+      }
+    }
+
+    if (
+      gate.allowListMembers &&
+      Array.isArray(gate.allowListUris) &&
+      gate.allowListUris.length > 0
+    ) {
+      const [memberRow] = await db
+        .select({ uri: listItems.uri })
+        .from(listItems)
+        .where(
+          and(
+            inArray(listItems.listUri, gate.allowListUris),
+            eq(listItems.subjectDid, replyAuthorDid)
+          )
+        )
+        .limit(1);
+      if (memberRow) return false;
+    }
+
+    return true;
   }
 
   private async processPost(
@@ -1361,7 +1514,8 @@ export class EventProcessor {
     cid: string,
     authorDid: string,
     record: any,
-    action: string = 'create'
+    action: string = 'create',
+    commitMetadata?: { rev?: string; seq?: string; time?: Date }
   ) {
     const authorReady = await this.ensureUser(authorDid);
     if (!authorReady) {
@@ -1401,10 +1555,20 @@ export class EventProcessor {
       rootCid: record.reply?.root.cid,
       embed: normalizedEmbed,
       facets: record.facets,
+      violatesThreadGate: record.reply
+        ? await this.evaluateThreadGateViolation(
+            record.reply.root?.uri || record.reply.parent?.uri,
+            authorDid,
+            uri
+          )
+        : false,
+      commitRev: commitMetadata?.rev,
+      commitSeq: commitMetadata?.seq,
+      commitTime: commitMetadata?.time,
       createdAt: this.safeDate(record.createdAt),
     };
 
-    // Create or update post and ensure aggregation row exists atomically
+    // Create or update post, archive post version, and ensure aggregation row exists atomically
     await withTransaction(db, async (tx) => {
       if (action === 'update') {
         await tx
@@ -1423,12 +1587,39 @@ export class EventProcessor {
               rootCid: post.rootCid ?? null,
               embed: post.embed ?? null,
               facets: post.facets ?? null,
+              violatesThreadGate: post.violatesThreadGate ?? false,
+              commitRev: post.commitRev ?? null,
+              commitSeq: post.commitSeq ?? null,
+              commitTime: post.commitTime ?? null,
               indexedAt: new Date(),
             },
           });
       } else {
         await tx.insert(posts).values(post);
       }
+
+      // Archive version snapshot for app.bsky.feed.getPostVersions
+      await tx
+        .insert(postVersions)
+        .values({
+          postUri: uri,
+          cid: post.cid,
+          record: {
+            $type: 'app.bsky.feed.post',
+            text: post.text,
+            createdAt: post.createdAt.toISOString(),
+            ...(post.langs ? { langs: post.langs } : {}),
+            ...(post.tags && Array.isArray(post.tags) && post.tags.length > 0
+              ? { tags: post.tags }
+              : {}),
+            ...(record.reply ? { reply: record.reply } : {}),
+            ...(post.embed ? { embed: post.embed } : {}),
+            ...(post.facets ? { facets: post.facets } : {}),
+          },
+          createdAt: post.createdAt,
+          indexedAt: new Date(),
+        })
+        .onConflictDoNothing();
 
       // Create post aggregation record only if not already created by out-of-order likes/reposts/replies
       await tx
@@ -2793,6 +2984,10 @@ export class EventProcessor {
           .update(posts)
           .set({ hasThreadGate: false })
           .where(eq(posts.uri, postUri));
+        await db
+          .update(posts)
+          .set({ violatesThreadGate: false })
+          .where(eq(posts.rootUri, postUri));
 
         await this.cacheService.invalidateThreadGate(postUri);
         await optimizedHydrator.invalidatePost(postUri);
@@ -2964,6 +3159,28 @@ export class EventProcessor {
         .update(posts)
         .set({ hasThreadGate: true })
         .where(eq(posts.uri, postUri));
+
+      // Re-evaluate existing replies in this thread against the new/updated threadgate
+      const existingReplies = await db
+        .select({
+          uri: posts.uri,
+          authorDid: posts.authorDid,
+        })
+        .from(posts)
+        .where(eq(posts.rootUri, postUri));
+
+      for (const reply of existingReplies) {
+        const violates = await this.evaluateThreadGateViolation(
+          postUri,
+          reply.authorDid,
+          reply.uri
+        );
+        await db
+          .update(posts)
+          .set({ violatesThreadGate: violates })
+          .where(eq(posts.uri, reply.uri));
+        await optimizedHydrator.invalidatePost(reply.uri);
+      }
 
       await this.cacheService.invalidateThreadGate(postUri);
       await optimizedHydrator.invalidatePost(postUri);

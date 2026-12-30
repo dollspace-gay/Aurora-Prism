@@ -22,6 +22,7 @@ import * as moderationService from './services/moderation-service';
 import * as unspeccedService from './services/unspecced-service';
 import * as postInteractionService from './services/post-interaction-service';
 import * as atprotoResolutionService from './services/atproto-resolution-service';
+import * as videoService from '../video-service';
 
 export class XRPCOrchestrator {
   // Bookmark Service
@@ -64,6 +65,24 @@ export class XRPCOrchestrator {
   }
   async getUploadLimits(req: Request, res: Response): Promise<void> {
     return utilityService.getUploadLimits(req, res);
+  }
+  async uploadVideo(req: Request, res: Response): Promise<void> {
+    return videoService.uploadVideo(req, res);
+  }
+  async startVideoUpload(req: Request, res: Response): Promise<void> {
+    return videoService.startUpload(req, res);
+  }
+  async uploadVideoPart(req: Request, res: Response): Promise<void> {
+    return videoService.uploadPart(req, res);
+  }
+  async finishVideoUpload(req: Request, res: Response): Promise<void> {
+    return videoService.finishUpload(req, res);
+  }
+  async abortVideoUpload(req: Request, res: Response): Promise<void> {
+    return videoService.abortUpload(req, res);
+  }
+  async getVideoUploadStatus(req: Request, res: Response): Promise<void> {
+    return videoService.getUploadStatus(req, res);
   }
   async sendInteractions(req: Request, res: Response): Promise<void> {
     return utilityService.sendInteractions(req, res);
@@ -344,6 +363,66 @@ export class XRPCOrchestrator {
     res: Response
   ): Promise<void> {
     return unspeccedService.getSuggestedUsersForSeeMore(req, res);
+  }
+  async searchPostsSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.searchPostsSkeleton(req, res);
+  }
+  async searchActorsSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.searchActorsSkeleton(req, res);
+  }
+  async searchStarterPacksSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.searchStarterPacksSkeleton(req, res);
+  }
+  async getSuggestionsSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.getSuggestionsSkeleton(req, res);
+  }
+  async getSuggestedUsersSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.getSuggestedUsersSkeleton(req, res);
+  }
+  async getOnboardingSuggestedUsersSkeleton(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    return unspeccedService.getOnboardingSuggestedUsersSkeleton(req, res);
+  }
+  async getSuggestedUsersForDiscoverSkeleton(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    return unspeccedService.getSuggestedUsersForDiscoverSkeleton(req, res);
+  }
+  async getSuggestedUsersForExploreSkeleton(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    return unspeccedService.getSuggestedUsersForExploreSkeleton(req, res);
+  }
+  async getSuggestedUsersForSeeMoreSkeleton(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    return unspeccedService.getSuggestedUsersForSeeMoreSkeleton(req, res);
+  }
+  async getSuggestedFeedsSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.getSuggestedFeedsSkeleton(req, res);
+  }
+  async getSuggestedStarterPacksSkeleton(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    return unspeccedService.getSuggestedStarterPacksSkeleton(req, res);
+  }
+  async getOnboardingSuggestedStarterPacksSkeleton(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    return unspeccedService.getOnboardingSuggestedStarterPacksSkeleton(
+      req,
+      res
+    );
+  }
+  async getTrendsSkeleton(req: Request, res: Response): Promise<void> {
+    return unspeccedService.getTrendsSkeleton(req, res);
   }
 
   // Post Interaction Service

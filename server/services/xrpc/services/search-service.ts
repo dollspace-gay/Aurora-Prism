@@ -7,7 +7,11 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { storage } from '../../../storage';
 import { pool } from '../../../db';
-import { searchService, InvalidSearchCursorError } from '../../search';
+import {
+  searchService,
+  InvalidSearchCursorError,
+  tokenizeMultilingualQuery,
+} from '../../search';
 import { passThroughSearchService } from '../../pass-through-search';
 import { labelService } from '../../label';
 import { getAuthenticatedDid } from '../utils/auth-helpers';
@@ -221,14 +225,43 @@ export async function searchPostsV2(
     const sqlParams: unknown[] = [];
     let idx = 1;
     const trimmedQuery = params.query?.trim() || '';
-    const vectorExpr = `COALESCE(search_vector, to_tsvector('english', COALESCE(text, '')))`;
+    const { isNonLatin, tokens: mlTokens } = tokenizeMultilingualQuery(
+      trimmedQuery,
+      params.queryLanguage
+    );
+    const tsConfig = isNonLatin ? 'simple' : 'english';
+    const vectorExpr = isNonLatin
+      ? `to_tsvector('simple', COALESCE(text, ''))`
+      : `COALESCE(search_vector, to_tsvector('english', COALESCE(text, '')))`;
 
     if (trimmedQuery) {
-      conditions.push(
-        `(${vectorExpr} @@ plainto_tsquery('english', $${idx}) OR text ILIKE '%' || $${idx} || '%')`
-      );
+      const qIdx = idx;
       sqlParams.push(trimmedQuery);
       idx++;
+
+      if (isNonLatin && mlTokens.length > 0) {
+        const effectiveTokens =
+          mlTokens.filter((t) => t !== trimmedQuery).length > 0
+            ? mlTokens.filter((t) => t !== trimmedQuery)
+            : mlTokens;
+        const tokenChecks: string[] = [];
+        for (const tok of effectiveTokens) {
+          tokenChecks.push(`text ILIKE $${idx}`);
+          sqlParams.push(`%${tok}%`);
+          idx++;
+        }
+        const minRequired = Math.max(1, Math.ceil(tokenChecks.length * 0.5));
+        const sumExpr = tokenChecks
+          .map((chk) => `(CASE WHEN ${chk} THEN 1 ELSE 0 END)`)
+          .join(' + ');
+        conditions.push(
+          `(${vectorExpr} @@ plainto_tsquery('${tsConfig}', $${qIdx}) OR text ILIKE '%' || $${qIdx} || '%' OR (${sumExpr}) >= ${minRequired})`
+        );
+      } else {
+        conditions.push(
+          `(${vectorExpr} @@ plainto_tsquery('${tsConfig}', $${qIdx}) OR text ILIKE '%' || $${qIdx} || '%')`
+        );
+      }
     }
 
     if (authors && authors.length > 0) {

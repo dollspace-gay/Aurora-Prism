@@ -51,6 +51,70 @@ function parseValidNumberCursor(cursor: string): number {
   return num;
 }
 
+const NON_LATIN_SCRIPT_RE =
+  /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f\u0600-\u06ff]/;
+const NON_LATIN_RUN_RE =
+  /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f\u0600-\u06ff]+/g;
+
+/**
+ * Tokenizes multilingual queries (Japanese, Chinese, Korean, Thai, Arabic, and mixed scripts)
+ * into whitespace terms + character bigrams so PostgreSQL search accurately matches and ranks
+ * unsegmented CJK/Thai/Arabic text without requiring external extensions.
+ */
+export function tokenizeMultilingualQuery(
+  query: string,
+  queryLanguage?: string
+): { isNonLatin: boolean; tokens: string[] } {
+  const trimmed = query.trim();
+  const explicitCjkLang =
+    queryLanguage !== undefined &&
+    ['ja', 'zh', 'ko', 'th', 'ar'].includes(queryLanguage);
+  const hasNonLatinChars = NON_LATIN_SCRIPT_RE.test(trimmed);
+  const isNonLatin = explicitCjkLang || hasNonLatinChars;
+
+  if (!trimmed) {
+    return { isNonLatin, tokens: [] };
+  }
+
+  const tokenSet = new Set<string>();
+  const parts = trimmed
+    .split(/[\s\u3000,.;:!?()[\]{}"'「」『』【】、。！？]+/)
+    .filter(Boolean);
+
+  for (const part of parts) {
+    if (NON_LATIN_SCRIPT_RE.test(part)) {
+      const runs = part.match(NON_LATIN_RUN_RE) || [part];
+      for (const run of runs) {
+        const chars = Array.from(run);
+        if (chars.length <= 2) {
+          tokenSet.add(run);
+        } else {
+          // Add full segment AND overlapping character bigrams (e.g. 東京タワー -> 東京, 京タ, タワ, ワー)
+          tokenSet.add(run);
+          for (let i = 0; i < chars.length - 1 && tokenSet.size < 14; i++) {
+            tokenSet.add(chars[i] + chars[i + 1]);
+          }
+        }
+      }
+      // Also preserve any Latin/ASCII sub-tokens inside mixed strings (e.g. "ATProto開発")
+      const latinRuns = part
+        .split(NON_LATIN_RUN_RE)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 2);
+      for (const lr of latinRuns) {
+        if (tokenSet.size < 14) tokenSet.add(lr);
+      }
+    } else if (part.length >= 1 && tokenSet.size < 14) {
+      tokenSet.add(part);
+    }
+  }
+
+  return {
+    isNonLatin,
+    tokens: Array.from(tokenSet).slice(0, 12),
+  };
+}
+
 class SearchService {
   private pgTrgmSupported: boolean | null = null;
 
@@ -93,14 +157,48 @@ class SearchService {
       return { posts: [] };
     }
 
-    const vectorExpr = `COALESCE(search_vector, to_tsvector('english', COALESCE(text, '')))`;
+    const { isNonLatin, tokens: mlTokens } = tokenizeMultilingualQuery(
+      trimmedQuery,
+      lang
+    );
+    const vectorExpr = isNonLatin
+      ? `to_tsvector('simple', COALESCE(text, ''))`
+      : `COALESCE(search_vector, to_tsvector('english', COALESCE(text, '')))`;
+    const tsConfig = isNonLatin ? 'simple' : 'english';
 
     // Build WHERE conditions
-    const conditions: string[] = [
-      `(${vectorExpr} @@ plainto_tsquery('english', $1) OR text ILIKE '%' || $1 || '%')`,
-    ];
     const params: (string | Date | number)[] = [trimmedQuery];
     let paramIndex = 2;
+    const tokenScoreParts: string[] = [
+      `CASE WHEN text ILIKE '%' || $1 || '%' THEN 0.5 ELSE 0 END`,
+    ];
+
+    const conditions: string[] = [];
+    if (isNonLatin && mlTokens.length > 0) {
+      const tokenChecks: string[] = [];
+      const bigramTokens = mlTokens.filter((t) => t !== trimmedQuery);
+      const effectiveTokens = bigramTokens.length > 0 ? bigramTokens : mlTokens;
+      for (const tok of effectiveTokens) {
+        tokenChecks.push(`text ILIKE $${paramIndex}`);
+        tokenScoreParts.push(
+          `CASE WHEN text ILIKE $${paramIndex} THEN ${Number((0.4 / effectiveTokens.length).toFixed(4))} ELSE 0 END`
+        );
+        params.push(`%${tok}%`);
+        paramIndex++;
+      }
+      // Require either full phrase match, all whitespace-separated terms, or >=50% of bigrams
+      const minRequired = Math.max(1, Math.ceil(tokenChecks.length * 0.5));
+      const sumExpr = tokenChecks
+        .map((chk) => `(CASE WHEN ${chk} THEN 1 ELSE 0 END)`)
+        .join(' + ');
+      conditions.push(
+        `(${vectorExpr} @@ plainto_tsquery('${tsConfig}', $1) OR text ILIKE '%' || $1 || '%' OR (${sumExpr}) >= ${minRequired})`
+      );
+    } else {
+      conditions.push(
+        `(${vectorExpr} @@ plainto_tsquery('${tsConfig}', $1) OR text ILIKE '%' || $1 || '%')`
+      );
+    }
 
     if (since) {
       conditions.push(`created_at >= $${paramIndex}`);
@@ -161,7 +259,7 @@ class SearchService {
 
     let orderBy: string;
     let cursorCondition: string | null = null;
-    const rankExpr = `GREATEST(ts_rank(${vectorExpr}, plainto_tsquery('english', $1)), 0.0001)`;
+    const rankExpr = `GREATEST(ts_rank(${vectorExpr}, plainto_tsquery('${tsConfig}', $1)) + (${tokenScoreParts.join(' + ')}), 0.0001)`;
 
     if (sort === 'latest') {
       orderBy = 'ORDER BY created_at DESC, uri DESC';
