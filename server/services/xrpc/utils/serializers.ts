@@ -44,7 +44,8 @@ export function multihashToCid(multihash: string): string | null {
     return cidObj.toString();
   } catch (error) {
     console.error(
-      `[MULTIHASH_TO_CID] Error converting multihash: ${multihash}`,
+      '[MULTIHASH_TO_CID] Error converting multihash: %s',
+      multihash,
       error
     );
     return null;
@@ -385,7 +386,8 @@ export async function serializePosts(
     const foundDids = new Set(authors.map((a) => a.did));
     const missingDids = authorDids.filter((did) => !foundDids.has(did));
     console.warn(
-      `[SERIALIZE_POSTS] ${missingDids.length} authors missing from database:`,
+      '[SERIALIZE_POSTS] %s authors missing from database:',
+      missingDids.length,
       missingDids
     );
   }
@@ -574,7 +576,8 @@ export async function serializePosts(
           record.embed = transformedEmbed;
         } else {
           console.warn(
-            `[SERIALIZE_POSTS] Invalid embed for post ${post.uri}:`,
+            '[SERIALIZE_POSTS] Invalid embed for post %s:',
+            post.uri,
             post.embed
           );
           // Don't include invalid embeds

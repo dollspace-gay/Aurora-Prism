@@ -425,7 +425,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
             success = true;
           } else {
             console.error(
-              `[REDIS] Worker ${workerId} error processing ${event.type}:`,
+              '[REDIS] Worker %s error processing %s:',
+              workerId,
+              event.type,
               error
             );
             // Don't acknowledge - message will be retried
@@ -507,7 +509,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
               }
             } catch (error) {
               console.error(
-                `[REDIS] Worker ${workerId} pipeline ${pipelineId} error:`,
+                '[REDIS] Worker %s pipeline %s error:',
+                workerId,
+                pipelineId,
                 error
               );
               await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -613,6 +617,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Pattern: /img/{preset}/plain/{did}/{cid}@{format}
   app.get(
     '/img/:preset/plain/:did/:cidWithFormat',
+    apiLimiter,
     async (req: Request, res: Response) => {
       try {
         const { preset, did, cidWithFormat } = req.params;
@@ -787,7 +792,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Authentication endpoints - OAuth 2.0 with AT Protocol
 
   // OAuth client metadata endpoint
-  app.get('/client-metadata.json', async (req, res) => {
+  app.get('/client-metadata.json', apiLimiter, async (req, res) => {
     try {
       const { oauthService } = await import('./services/oauth-service');
       await oauthService.ensureInitialized();
@@ -799,7 +804,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // JWKS endpoint for OAuth client
-  app.get('/jwks.json', async (req, res) => {
+  app.get('/jwks.json', apiLimiter, async (req, res) => {
     try {
       const { oauthService } = await import('./services/oauth-service');
       await oauthService.ensureInitialized();
@@ -1334,7 +1339,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
                         skippedCount++;
                       } else {
                         console.error(
-                          `[BACKFILL_LIKES] Error fetching ${postUri}:`,
+                          '[BACKFILL_LIKES] Error fetching %s:',
+                          postUri,
                           msg
                         );
                         failedCount++;
@@ -3905,7 +3911,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     '/xrpc/app.bsky.video.getUploadStatus',
     xrpcOrchestrator.getVideoUploadStatus.bind(xrpcOrchestrator)
   );
-  app.get('/video/:did/:cid/:asset', async (req, res) => {
+  app.get('/video/:did/:cid/:asset', apiLimiter, async (req, res) => {
     const { serveTranscodedVideoAsset } =
       await import('./services/video-service');
     return serveTranscodedVideoAsset(req, res);
@@ -4216,7 +4222,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     });
   });
 
-  app.get('/ready', async (_req, res) => {
+  app.get('/ready', apiLimiter, async (_req, res) => {
     try {
       const { pool } = await import('./db');
       const redisFirehoseStatus = await redisQueue.getFirehoseStatus();

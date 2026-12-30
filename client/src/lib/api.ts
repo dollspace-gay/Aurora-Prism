@@ -86,7 +86,7 @@ const request = async <T = unknown>(
     headers['X-CSRF-Token'] = csrf;
   }
 
-  console.log(`[API] ${method} ${url}`, {
+  console.log('[API] %s %s', method, url, {
     hasCSRF: !!csrf,
     retryCount,
     usingCookieAuth: true,

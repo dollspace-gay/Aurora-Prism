@@ -368,7 +368,8 @@ class ConstellationIntegration {
         } catch (error) {
           // Log error but continue processing other posts
           console.error(
-            `[CONSTELLATION] Error fetching stats for ${uri}:`,
+            '[CONSTELLATION] Error fetching stats for %s:',
+            uri,
             error
           );
         }

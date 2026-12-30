@@ -61,7 +61,8 @@ export class EmbedResolver {
       return cidObj.toString();
     } catch (error) {
       console.error(
-        `[EMBED_RESOLVER] Error converting multihash: ${multihash}`,
+        '[EMBED_RESOLVER] Error converting multihash: %s',
+        multihash,
         error
       );
       return null;

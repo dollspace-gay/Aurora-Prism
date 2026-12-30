@@ -272,7 +272,8 @@ export class ThreadContextBackfillService {
               // Post doesn't exist, skip silently
             } else {
               console.error(
-                `[THREAD_CONTEXT] Error fetching post ${postUri}:`,
+                '[THREAD_CONTEXT] Error fetching post %s:',
+                postUri,
                 error.message
               );
             }

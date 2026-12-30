@@ -53,7 +53,20 @@ function getVideoBaseDir(): string {
 }
 
 function sanitizeSegment(seg: string): string {
-  return seg.replace(/[^a-zA-Z0-9._:-]/g, '_');
+  return path.basename(seg).replace(/[^a-zA-Z0-9._:-]/g, '_');
+}
+
+function resolveSafeVideoPath(...segments: string[]): string {
+  const resolvedBase = path.resolve(getVideoBaseDir());
+  const safeSegments = segments.map(sanitizeSegment);
+  const resolvedTarget = path.resolve(resolvedBase, ...safeSegments);
+  if (
+    resolvedTarget !== resolvedBase &&
+    !resolvedTarget.startsWith(resolvedBase + path.sep)
+  ) {
+    throw new Error('Invalid video storage path');
+  }
+  return resolvedTarget;
 }
 
 async function readRawStream(req: Request, maxBytes: number): Promise<Buffer> {
@@ -145,14 +158,10 @@ async function transcodeVideoJob(
   userDid: string,
   inputPath: string
 ): Promise<void> {
-  const jobWorkDir = path.join(
-    getVideoBaseDir(),
-    'jobs',
-    sanitizeSegment(jobId)
-  );
+  const jobWorkDir = resolveSafeVideoPath('jobs', jobId);
   await fs.promises.mkdir(jobWorkDir, { recursive: true });
-  const mp4OutPath = path.join(jobWorkDir, 'output.mp4');
-  const thumbOutPath = path.join(jobWorkDir, 'thumbnail.jpg');
+  const mp4OutPath = resolveSafeVideoPath('jobs', jobId, 'output.mp4');
+  const thumbOutPath = resolveSafeVideoPath('jobs', jobId, 'thumbnail.jpg');
 
   try {
     await db
@@ -232,14 +241,14 @@ async function transcodeVideoJob(
     const outputCid = CID.createV1(0x55, digest).toString();
 
     // Publish output directory under /video/:did/:cid/ for HLS & thumbnail serving
-    const outMediaDir = path.join(
-      getVideoBaseDir(),
-      'published',
-      sanitizeSegment(userDid),
-      sanitizeSegment(outputCid)
-    );
+    const outMediaDir = resolveSafeVideoPath('published', userDid, outputCid);
     await fs.promises.mkdir(outMediaDir, { recursive: true });
-    const finalMp4Path = path.join(outMediaDir, 'video.mp4');
+    const finalMp4Path = resolveSafeVideoPath(
+      'published',
+      userDid,
+      outputCid,
+      'video.mp4'
+    );
     await fs.promises.copyFile(mp4OutPath, finalMp4Path);
 
     // Generate HLS playlist & segments
@@ -584,16 +593,14 @@ export async function uploadPart(req: Request, res: Response): Promise<void> {
       req,
       upload.partSizeBytes + 1024 * 1024
     );
-    const partsDir = path.join(
-      getVideoBaseDir(),
-      'parts',
-      sanitizeSegment(query.jobId)
-    );
+    const partsDir = resolveSafeVideoPath('parts', query.jobId);
     await fs.promises.mkdir(partsDir, { recursive: true });
-    await fs.promises.writeFile(
-      path.join(partsDir, `part-${query.partNumber}`),
-      partBytes
+    const partFilePath = resolveSafeVideoPath(
+      'parts',
+      query.jobId,
+      `part-${query.partNumber}`
     );
+    await fs.promises.writeFile(partFilePath, partBytes);
 
     const existingParts = Array.isArray(upload.receivedParts)
       ? upload.receivedParts
@@ -651,23 +658,15 @@ export async function finishUpload(req: Request, res: Response): Promise<void> {
       }
     }
 
-    const partsDir = path.join(
-      getVideoBaseDir(),
-      'parts',
-      sanitizeSegment(jobId)
-    );
-    const stagingDir = path.join(getVideoBaseDir(), 'staging');
+    const partsDir = resolveSafeVideoPath('parts', jobId);
+    const stagingDir = resolveSafeVideoPath('staging');
     await fs.promises.mkdir(stagingDir, { recursive: true });
-    const assembledPath = path.join(
-      stagingDir,
-      `${sanitizeSegment(jobId)}.bin`
-    );
+    const assembledPath = resolveSafeVideoPath('staging', `${jobId}.bin`);
 
     const buffers: Buffer[] = [];
     for (let i = 1; i <= upload.partCount; i++) {
-      buffers.push(
-        await fs.promises.readFile(path.join(partsDir, `part-${i}`))
-      );
+      const partFilePath = resolveSafeVideoPath('parts', jobId, `part-${i}`);
+      buffers.push(await fs.promises.readFile(partFilePath));
     }
     await fs.promises.writeFile(assembledPath, Buffer.concat(buffers));
     await fs.promises
@@ -730,11 +729,7 @@ export async function abortUpload(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const partsDir = path.join(
-      getVideoBaseDir(),
-      'parts',
-      sanitizeSegment(jobId)
-    );
+    const partsDir = resolveSafeVideoPath('parts', jobId);
     await fs.promises
       .rm(partsDir, { recursive: true, force: true })
       .catch(() => {});
@@ -827,14 +822,22 @@ export async function serveTranscodedVideoAsset(
 ): Promise<void> {
   try {
     const { did, cid, asset } = req.params;
-    const safeAsset = path.basename(asset || 'playlist.m3u8');
-    const filePath = path.join(
-      getVideoBaseDir(),
-      'published',
-      sanitizeSegment(did),
-      sanitizeSegment(cid),
-      safeAsset
-    );
+    const requestedAsset = asset || 'playlist.m3u8';
+    if (
+      requestedAsset.includes('..') ||
+      requestedAsset.includes('/') ||
+      requestedAsset.includes('\\') ||
+      !/^[a-zA-Z0-9._-]+$/.test(requestedAsset)
+    ) {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Invalid video asset name',
+      });
+      return;
+    }
+
+    const safeAsset = path.basename(requestedAsset);
+    const filePath = resolveSafeVideoPath('published', did, cid, safeAsset);
 
     if (!fs.existsSync(filePath)) {
       res

@@ -12,11 +12,19 @@ import { commitVerifier } from './commit-verifier';
 (globalThis as any).WebSocket = WebSocket;
 
 function normalizeRelayBaseUrl(rawUrl: string): string {
-  return rawUrl
-    .trim()
-    .replace(/\/xrpc\/com\.atproto\.sync\.subscribeRepos\/?$/, '')
-    .replace(/\/xrpc\/?$/, '')
-    .replace(/\/+$/, '');
+  let cleaned = rawUrl.trim();
+  while (cleaned.endsWith('/')) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  if (cleaned.endsWith('/xrpc/com.atproto.sync.subscribeRepos')) {
+    cleaned = cleaned.slice(0, -'/xrpc/com.atproto.sync.subscribeRepos'.length);
+  } else if (cleaned.endsWith('/xrpc')) {
+    cleaned = cleaned.slice(0, -'/xrpc'.length);
+  }
+  while (cleaned.endsWith('/')) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Firehose events have dynamic structure from relay
@@ -880,7 +888,8 @@ export function initializeAdditionalRelays() {
 
   if (additionalRelayUrls.length > 0) {
     console.log(
-      `[FIREHOSE] Initializing ${additionalRelayUrls.length} additional relay sources:`,
+      '[FIREHOSE] Initializing %s additional relay sources:',
+      additionalRelayUrls.length,
       additionalRelayUrls
     );
 

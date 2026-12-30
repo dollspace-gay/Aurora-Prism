@@ -30,7 +30,10 @@ import { storage } from '../../../storage';
 import { didResolver } from '../../did-resolver';
 import { resolveBuiltInLexiconSchema } from '../../lexicon-validator';
 import { isUrlSafeToFetch, safeFetch } from '../../../utils/security';
-import { isLoopbackHost } from '../../../utils/atproto-keys';
+import {
+  buildUntaintedLoopbackUrl,
+  isLoopbackHost,
+} from '../../../utils/atproto-keys';
 import { getProfiles } from '../utils/profile-builder';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
@@ -280,24 +283,156 @@ function decodeHtmlEntities(input: string): string {
     .trim();
 }
 
-function extractMetaTag(html: string, keys: string[]): string {
-  for (const key of keys) {
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re1 = new RegExp(
-      `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["']`,
-      'i'
-    );
-    const m1 = html.match(re1);
-    if (m1?.[1]) return decodeHtmlEntities(m1[1]);
-
-    const re2 = new RegExp(
-      `<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["']`,
-      'i'
-    );
-    const m2 = html.match(re2);
-    if (m2?.[1]) return decodeHtmlEntities(m2[1]);
+function parseTagAttributes(attrSlice: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  let i = 0;
+  const n = attrSlice.length;
+  while (i < n) {
+    while (i < n && (attrSlice.charCodeAt(i) <= 32 || attrSlice[i] === '/')) {
+      i++;
+    }
+    if (i >= n) break;
+    const nameStart = i;
+    while (
+      i < n &&
+      attrSlice.charCodeAt(i) > 32 &&
+      attrSlice[i] !== '=' &&
+      attrSlice[i] !== '/'
+    ) {
+      i++;
+    }
+    const name = attrSlice.slice(nameStart, i).toLowerCase();
+    while (i < n && attrSlice.charCodeAt(i) <= 32) i++;
+    if (!name || i >= n || attrSlice[i] !== '=') {
+      if (name) attrs[name] = '';
+      continue;
+    }
+    i++; // skip '='
+    while (i < n && attrSlice.charCodeAt(i) <= 32) i++;
+    if (i >= n) break;
+    const quote = attrSlice[i];
+    let val = '';
+    if (quote === '"' || quote === "'") {
+      i++;
+      const valStart = i;
+      const closeQuote = attrSlice.indexOf(quote, i);
+      if (closeQuote === -1) {
+        val = attrSlice.slice(valStart);
+        i = n;
+      } else {
+        val = attrSlice.slice(valStart, closeQuote);
+        i = closeQuote + 1;
+      }
+    } else {
+      const valStart = i;
+      while (i < n && attrSlice.charCodeAt(i) > 32) i++;
+      val = attrSlice.slice(valStart, i);
+    }
+    attrs[name] = val;
   }
-  return '';
+  return attrs;
+}
+
+/**
+ * Linear O(N) HTML metadata scanner without regex backtracking on untrusted HTML.
+ */
+function parseHtmlHeadMetadata(html: string): {
+  metaMap: Map<string, string>;
+  titleText: string;
+  discoveredAtUri?: string;
+} {
+  const metaMap = new Map<string, string>();
+  let titleText = '';
+  let discoveredAtUri: string | undefined;
+  const lower = html.toLowerCase();
+  let pos = 0;
+  const len = html.length;
+  let scannedTags = 0;
+
+  while (pos < len && scannedTags < 500) {
+    const lt = html.indexOf('<', pos);
+    if (lt === -1 || lt + 1 >= len) break;
+
+    // Skip HTML comments linearly
+    if (lower.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      if (endComment === -1) break;
+      pos = endComment + 3;
+      continue;
+    }
+
+    // Stop scanning once <body> starts (metadata lives in <head>)
+    if (
+      lower.startsWith('<body', lt) &&
+      (lt + 5 >= len ||
+        html.charCodeAt(lt + 5) <= 32 ||
+        html[lt + 5] === '>' ||
+        html[lt + 5] === '/')
+    ) {
+      break;
+    }
+
+    const gt = html.indexOf('>', lt + 1);
+    if (gt === -1) break;
+
+    // Guard against pathologically huge single tags
+    if (gt - lt <= 4096) {
+      scannedTags++;
+      const inner = html.slice(lt + 1, gt).trim();
+      let nameEnd = 0;
+      while (
+        nameEnd < inner.length &&
+        inner.charCodeAt(nameEnd) > 32 &&
+        inner[nameEnd] !== '/'
+      ) {
+        nameEnd++;
+      }
+      const tagName = inner.slice(0, nameEnd).toLowerCase();
+      const attrPart = inner.slice(nameEnd);
+
+      if (tagName === 'meta') {
+        const attrs = parseTagAttributes(attrPart);
+        const key = (attrs.property || attrs.name || '').toLowerCase();
+        const content = attrs.content;
+        if (key && typeof content === 'string') {
+          if (!metaMap.has(key)) {
+            metaMap.set(key, decodeHtmlEntities(content));
+          }
+          if (
+            !discoveredAtUri &&
+            key === 'atproto:record' &&
+            content.startsWith('at://')
+          ) {
+            discoveredAtUri = content;
+          }
+        }
+      } else if (tagName === 'link') {
+        const attrs = parseTagAttributes(attrPart);
+        const rel = (attrs.rel || '').toLowerCase();
+        const href = attrs.href || '';
+        if (
+          !discoveredAtUri &&
+          (rel === 'alternate' || rel === 'site.standard.document') &&
+          href.startsWith('at://')
+        ) {
+          discoveredAtUri = href;
+        }
+      } else if (tagName === 'title' && !titleText) {
+        const closeTitle = lower.indexOf('</title', gt + 1);
+        if (closeTitle !== -1 && closeTitle - (gt + 1) <= 4096) {
+          const rawTitle = html
+            .slice(gt + 1, closeTitle)
+            .split(/\s+/)
+            .join(' ');
+          titleText = decodeHtmlEntities(rawTitle);
+        }
+      }
+    }
+
+    pos = gt + 1;
+  }
+
+  return { metaMap, titleText, discoveredAtUri };
 }
 
 async function scrapeExternalWebpage(urlStr: string): Promise<{
@@ -330,9 +465,16 @@ async function scrapeExternalWebpage(urlStr: string): Promise<{
     return null;
   }
 
+  const loopbackScrapeUrl = allowLoopback
+    ? buildUntaintedLoopbackUrl(parsed)
+    : null;
+  if (allowLoopback && !loopbackScrapeUrl) {
+    return null;
+  }
+
   try {
-    const res = allowLoopback
-      ? await fetch(urlStr, {
+    const res = loopbackScrapeUrl
+      ? await fetch(loopbackScrapeUrl, {
           headers: {
             Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
             'User-Agent': 'AuroraPrism-LinkCardBot/1.0 (+https://atproto.com)',
@@ -358,37 +500,24 @@ async function scrapeExternalWebpage(urlStr: string): Promise<{
     );
     const html = rawBytes.toString('utf8');
 
-    const ogTitle = extractMetaTag(html, ['og:title', 'twitter:title']);
-    const titleTagMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const fallbackTitle = titleTagMatch?.[1]
-      ? decodeHtmlEntities(titleTagMatch[1].replace(/\s+/g, ' '))
-      : '';
-    const title = ogTitle || fallbackTitle;
-    const description = extractMetaTag(html, [
-      'og:description',
-      'twitter:description',
-      'description',
-    ]);
+    const { metaMap, titleText, discoveredAtUri } = parseHtmlHeadMetadata(html);
+    const ogTitle =
+      metaMap.get('og:title') || metaMap.get('twitter:title') || '';
+    const title = ogTitle || titleText;
+    const description =
+      metaMap.get('og:description') ||
+      metaMap.get('twitter:description') ||
+      metaMap.get('description') ||
+      '';
 
-    const atLinkMatch =
-      html.match(
-        /<link[^>]+rel=["'](?:alternate|site\.standard\.document)["'][^>]+href=["'](at:\/\/[^"']+)["']/i
-      ) ||
-      html.match(
-        /<link[^>]+href=["'](at:\/\/[^"']+)["'][^>]+rel=["'](?:alternate|site\.standard\.document)["']/i
-      ) ||
-      html.match(
-        /<meta[^>]+(?:property|name)=["']atproto:record["'][^>]+content=["'](at:\/\/[^"']+)["']/i
-      );
-
-    if (!title && !atLinkMatch?.[1]) {
+    if (!title && !discoveredAtUri) {
       return null;
     }
 
     const entry = {
       title: title || parsed.hostname,
       description: description || '',
-      discoveredAtUri: atLinkMatch?.[1],
+      discoveredAtUri,
       expiresAt: now + 15 * 60 * 1000,
     };
     if (embedScrapeCache.size > 500) {

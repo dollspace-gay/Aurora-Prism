@@ -192,7 +192,8 @@ export class AppViewJWTService {
       }
     } catch (err) {
       console.warn(
-        `[AppViewJWT] Failed to initialize ES256K key from ${PRIVATE_KEY_PATH}; falling back to HS256:`,
+        '[AppViewJWT] Failed to initialize ES256K key from %s; falling back to HS256:',
+        PRIVATE_KEY_PATH,
         err
       );
     }
@@ -424,7 +425,8 @@ export class AppViewJWTService {
       }
     } catch (error) {
       console.error(
-        `[AppViewJWT] Signature verification failed for DID ${signerDid}:`,
+        '[AppViewJWT] Signature verification failed for DID %s:',
+        signerDid,
         error
       );
       return false;

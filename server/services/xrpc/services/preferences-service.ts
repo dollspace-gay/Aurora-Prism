@@ -138,7 +138,8 @@ export async function getPreferences(
         }
       } catch (proxyErr) {
         console.warn(
-          `[PREFERENCES] PDS proxy unavailable for ${userDid}, falling back to local store:`,
+          '[PREFERENCES] PDS proxy unavailable for %s, falling back to local store:',
+          userDid,
           proxyErr instanceof Error ? proxyErr.message : proxyErr
         );
       }
@@ -190,7 +191,8 @@ export async function putPreferences(
         }
       } catch (proxyErr) {
         console.warn(
-          `[PREFERENCES] PDS proxy unavailable for ${userDid}, saved locally:`,
+          '[PREFERENCES] PDS proxy unavailable for %s, saved locally:',
+          userDid,
           proxyErr instanceof Error ? proxyErr.message : proxyErr
         );
       }

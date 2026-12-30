@@ -115,11 +115,11 @@ export class FirehoseAdapter implements InputAdapter {
     });
 
     this.firehose.on('error', ({ error }) => {
-      console.error(`[${this.getName()}] Firehose error:`, error);
+      console.error('[%s] Firehose error:', this.getName(), error);
     });
 
     this.firehose.on('websocketError', ({ error }) => {
-      console.error(`[${this.getName()}] Firehose websocket error:`, error);
+      console.error('[%s] Firehose websocket error:', this.getName(), error);
     });
 
     // @skyware/firehose >=0.5 requires explicit start() after constructing
@@ -165,7 +165,7 @@ export class FirehoseAdapter implements InputAdapter {
         return cursor || null;
       }
     } catch (error) {
-      console.error(`[${this.getName()}] Error loading cursor:`, error);
+      console.error('[%s] Error loading cursor:', this.getName(), error);
     }
 
     return null;
@@ -179,7 +179,7 @@ export class FirehoseAdapter implements InputAdapter {
     try {
       fs.writeFileSync(this.config.cursorFile, cursor);
     } catch (error) {
-      console.error(`[${this.getName()}] Error saving cursor:`, error);
+      console.error('[%s] Error saving cursor:', this.getName(), error);
     }
   }
 

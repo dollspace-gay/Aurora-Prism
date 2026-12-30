@@ -135,7 +135,8 @@ export class RepoBackfillService {
       console.log('[REPO_BACKFILL] ✓ Successfully processed %s', did);
     } catch (error: unknown) {
       console.error(
-        `[REPO_BACKFILL] Error processing ${did}:`,
+        '[REPO_BACKFILL] Error processing %s:',
+        did,
         getErrorMessage(error)
       );
       throw error;
@@ -329,7 +330,8 @@ export class RepoBackfillService {
       const pdsUrl = pdsService.serviceEndpoint;
       if (typeof pdsUrl !== 'string') {
         console.warn(
-          `[REPO_BACKFILL] Invalid PDS endpoint found for ${did}:`,
+          '[REPO_BACKFILL] Invalid PDS endpoint found for %s:',
+          did,
           pdsUrl
         );
         return;
@@ -516,7 +518,9 @@ export class RepoBackfillService {
             } else {
               // Log other errors for debugging
               console.error(
-                `[REPO_BACKFILL] Error processing ${collection}/${rkey}:`,
+                '[REPO_BACKFILL] Error processing %s/%s:',
+                collection,
+                rkey,
                 getErrorMessage(error)
               );
               recordsSkipped++;
@@ -615,7 +619,8 @@ export class RepoBackfillService {
             // Ignore duplicate key errors (user was created by another process)
             if (!hasErrorCode(error, '23505')) {
               console.error(
-                `[REPO_BACKFILL] Error creating user ${userDid}:`,
+                '[REPO_BACKFILL] Error creating user %s:',
+                userDid,
                 getErrorMessage(error)
               );
             }
@@ -712,7 +717,8 @@ export class RepoBackfillService {
             }
           } catch (error: unknown) {
             console.error(
-              `[REPO_BACKFILL] Error checking user ${did}:`,
+              '[REPO_BACKFILL] Error checking user %s:',
+              did,
               getErrorMessage(error)
             );
           }

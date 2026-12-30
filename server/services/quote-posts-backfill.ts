@@ -55,7 +55,8 @@ export class QuotePostsBackfillService {
             totalQuotesFetched += result.quotesFetched;
           } catch (error: unknown) {
             console.error(
-              `[QUOTE_POSTS] Error fetching quotes for ${post.uri}:`,
+              '[QUOTE_POSTS] Error fetching quotes for %s:',
+              post.uri,
               getErrorMessage(error)
             );
           }
@@ -135,7 +136,8 @@ export class QuotePostsBackfillService {
             break;
           }
           console.error(
-            `[QUOTE_POSTS] Error querying quotes for ${postUri}:`,
+            '[QUOTE_POSTS] Error querying quotes for %s:',
+            postUri,
             msg
           );
           break;
@@ -258,7 +260,8 @@ export class QuotePostsBackfillService {
             // Post was deleted, skip silently
           } else {
             console.error(
-              `[QUOTE_POSTS] Error fetching quote post ${quoteUri}:`,
+              '[QUOTE_POSTS] Error fetching quote post %s:',
+              quoteUri,
               msg
             );
           }
@@ -300,7 +303,8 @@ export class QuotePostsBackfillService {
         totalQuotesFetched += result.quotesFetched;
       } catch (error: unknown) {
         console.error(
-          `[QUOTE_POSTS] Error fetching quotes for ${post.uri}:`,
+          '[QUOTE_POSTS] Error fetching quotes for %s:',
+          post.uri,
           getErrorMessage(error)
         );
       }

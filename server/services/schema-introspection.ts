@@ -4,12 +4,22 @@ import ws from 'ws';
 
 const databaseUrl = process.env.DATABASE_URL!;
 
-// Detect if we're using Neon (serverless) or standard PostgreSQL
-const isNeon =
-  databaseUrl.includes('neon.tech') ||
-  databaseUrl.includes('@ep-') ||
-  databaseUrl.includes('neon.') ||
-  databaseUrl.includes('pooler.supabase.com');
+// Detect if we're using Neon (serverless) or standard PostgreSQL by parsing URL hostname
+function isNeonConnectionUrl(urlStr: string): boolean {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return (
+      host === 'neon.tech' ||
+      host.endsWith('.neon.tech') ||
+      host === 'pooler.supabase.com' ||
+      host.endsWith('.pooler.supabase.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const isNeon = isNeonConnectionUrl(databaseUrl);
 
 interface QueryablePool {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- PostgreSQL query result rows are shaped per query

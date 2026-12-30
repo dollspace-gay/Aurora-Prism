@@ -142,7 +142,8 @@ export class EventEnricher {
         }
       } catch (error) {
         console.error(
-          `[ENRICHER] Error enriching event for ${authorDid}:`,
+          '[ENRICHER] Error enriching event for %s:',
+          authorDid,
           error
         );
       }

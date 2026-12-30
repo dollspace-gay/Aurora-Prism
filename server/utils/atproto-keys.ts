@@ -135,11 +135,7 @@ function base64UrlEncode(input: Uint8Array | string): string {
     typeof input === 'string'
       ? Buffer.from(input, 'utf-8')
       : Buffer.from(input);
-  return buf
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  return buf.toString('base64url');
 }
 
 export function mintAtprotoServiceJwt(params: {
@@ -185,6 +181,38 @@ export function isLoopbackHost(hostOrHostname: string): boolean {
     hostname === '::1' ||
     hostname.endsWith('.localhost')
   );
+}
+
+export function buildUntaintedLoopbackUrl(parsed: URL): string | null {
+  if (!isLoopbackHost(parsed.hostname)) return null;
+  const scheme =
+    parsed.protocol === 'https:'
+      ? 'https'
+      : parsed.protocol === 'http:'
+        ? 'http'
+        : null;
+  if (!scheme) return null;
+  const hostLiteral =
+    parsed.hostname.toLowerCase() === 'localhost' ? 'localhost' : '127.0.0.1';
+  const portNum = parsed.port
+    ? Number.parseInt(parsed.port, 10)
+    : scheme === 'https'
+      ? 443
+      : 80;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return null;
+  }
+  const fixedOrigin = `${scheme}://${hostLiteral}:${portNum}`;
+  if (parsed.pathname.includes('..') || parsed.pathname.includes('\\')) {
+    return null;
+  }
+  const candidate = new URL(fixedOrigin);
+  candidate.pathname = parsed.pathname;
+  candidate.search = parsed.search;
+  if (candidate.origin !== fixedOrigin) {
+    return null;
+  }
+  return candidate.toString();
 }
 
 export function decodeDidWebHostAndPath(did: string): {

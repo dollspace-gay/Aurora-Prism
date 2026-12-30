@@ -96,6 +96,14 @@ export async function getProfiles(
   const dids = await Promise.all(
     actors.map(async (actor) => {
       if (actor.startsWith('did:')) {
+        if (
+          actor.length > 2048 ||
+          !/^did:[a-z0-9]+:[a-zA-Z0-9._:%-]+$/i.test(actor) ||
+          actor.endsWith(':') ||
+          actor.endsWith('%')
+        ) {
+          return undefined;
+        }
         return actor;
       }
 
@@ -140,7 +148,7 @@ export async function getProfiles(
   const existingDids = new Set(existingUsers.map((u) => u.did));
   const missingDids = uniqueDids.filter((did) => !existingDids.has(did));
 
-  if (missingDids.length > 0) {
+  if (missingDids.length > 0 && process.env.SKIP_PDS_FETCHING !== 'true') {
     await Promise.all(
       missingDids.map(async (did) => {
         try {
@@ -148,7 +156,8 @@ export async function getProfiles(
           await pdsDataFetcher.fetchUser(did);
         } catch (error) {
           console.error(
-            `[PROFILE_BUILDER] Failed to fetch user ${did} from PDS:`,
+            '[PROFILE_BUILDER] Failed to fetch user %s from PDS:',
+            did,
             error
           );
         }

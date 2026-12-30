@@ -657,11 +657,31 @@ async function run() {
     `HTTP ${sendIntRes.status} ${sendIntRes.text.slice(0, 120)}`
   );
 
+  // R18: app.bsky.actor.getProfile rejects malformed DID at-identifiers immediately (HTTP 400 <200ms)
+  // Previously, "did:plc:abc,,,,!" bypassed schema validation, triggered PDSDataFetcher.sanitizeDID
+  // (CodeQL #43 ReDoS) and stalled ~7.4s awaiting outbound PLC Directory lookup on invalid DID syntax.
+  const r18Start = Date.now();
+  const malformedActorRes = await req(
+    `/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(
+      `did:plc:regalice234567234567234a${','.repeat(4000)}!`
+    )}`
+  );
+  const r18Elapsed = Date.now() - r18Start;
+  check(
+    'R18',
+    'app.bsky.actor.getProfile rejects malformed DID at-identifier with HTTP 400 in <200ms without outbound PLC stall',
+    malformedActorRes.status === 400 &&
+      malformedActorRes.json?.error === 'InvalidRequest' &&
+      r18Elapsed < 200,
+    'HTTP 400 InvalidRequest in <200ms',
+    `HTTP ${malformedActorRes.status} (${r18Elapsed}ms) ${malformedActorRes.text.slice(0, 120)}`
+  );
+
   await cleanFixtures();
   await redis.quit();
   await db.end();
 
-  const totalChecks = 17;
+  const totalChecks = 18;
   console.log(
     `\nCompleted ${totalChecks} regression checks: ${totalChecks - failures.length} PASS, ${failures.length} FAIL`
   );

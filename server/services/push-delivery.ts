@@ -23,6 +23,11 @@ import {
   type Notification,
   type PushSubscription,
 } from '@shared/schema';
+import { isUrlSafeToFetch, safeFetch } from '../utils/security';
+import {
+  buildUntaintedLoopbackUrl,
+  isLoopbackHost,
+} from '../utils/atproto-keys';
 
 interface WebPushKeys {
   p256dh?: string;
@@ -225,7 +230,24 @@ export class PushDeliveryService {
       return 0;
     }
 
-    const { token: vapidJwt, publicKeyB64 } = this.signVapidJwt(endpoint);
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(endpoint);
+    } catch {
+      return 0;
+    }
+
+    const allowLoopback =
+      process.env.ALLOW_LOOPBACK_WEBPUSH === 'true' &&
+      isLoopbackHost(parsedEndpoint.hostname);
+
+    if (!allowLoopback && !isUrlSafeToFetch(parsedEndpoint.toString())) {
+      return 0;
+    }
+
+    const safeEndpointUrl = parsedEndpoint.toString();
+    const { token: vapidJwt, publicKeyB64 } =
+      this.signVapidJwt(safeEndpointUrl);
     const keys = this.parseWebKeys(sub.keys);
     const headers: Record<string, string> = {
       TTL: '86400',
@@ -247,12 +269,21 @@ export class PushDeliveryService {
       headers['Content-Type'] = 'application/json';
     }
 
-    const response = await fetch(endpoint, {
+    const fetchOptions: RequestInit = {
       method: 'POST',
       headers,
       body: body as unknown as BodyInit,
       signal: AbortSignal.timeout(8000),
-    });
+    };
+    const loopbackPushUrl = allowLoopback
+      ? buildUntaintedLoopbackUrl(parsedEndpoint)
+      : null;
+    if (allowLoopback && !loopbackPushUrl) {
+      return 0;
+    }
+    const response = loopbackPushUrl
+      ? await fetch(loopbackPushUrl, fetchOptions)
+      : await safeFetch(safeEndpointUrl, fetchOptions);
     return response.status;
   }
 

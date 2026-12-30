@@ -188,7 +188,7 @@ async function validateDNS(hostname: string): Promise<boolean> {
     return true;
   } catch (err) {
     // DNS lookup failed - fail closed for security
-    console.error(`[SECURITY] DNS lookup failed for ${hostname}:`, err);
+    console.error('[SECURITY] DNS lookup failed for %s:', hostname, err);
     return false;
   }
 }

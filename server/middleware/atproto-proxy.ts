@@ -4,9 +4,11 @@ import { authService, validateAndRefreshSession } from '../services/auth';
 import {
   isContentTypeSafe,
   isUrlSafeToFetch,
+  safeFetch,
   sanitizeResponseHeaders,
 } from '../utils/security';
 import {
+  buildUntaintedLoopbackUrl,
   decodeDidWebHostAndPath,
   isLoopbackHost,
   mintAtprotoServiceJwt,
@@ -115,7 +117,38 @@ export const atprotoProxyMiddleware = async (
       return;
     }
 
-    const targetUrl = new URL(req.originalUrl, matchingService.serviceEndpoint);
+    const nsid = req.path.replace(/^\/xrpc\//, '').split('/')[0];
+    if (!nsid || !/^[a-zA-Z0-9.-]+$/.test(nsid)) {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Invalid XRPC NSID path for service proxy',
+      });
+      return;
+    }
+
+    let baseEndpoint: URL;
+    try {
+      baseEndpoint = new URL(matchingService.serviceEndpoint);
+    } catch {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Invalid serviceEndpoint URL in DID document',
+      });
+      return;
+    }
+
+    const incomingParsed = new URL(req.originalUrl, 'http://localhost');
+    const targetUrl = new URL(baseEndpoint.toString());
+    targetUrl.pathname = `/xrpc/${nsid}`;
+    targetUrl.search = incomingParsed.search;
+
+    if (targetUrl.origin !== baseEndpoint.origin) {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Target URL origin mismatch',
+      });
+      return;
+    }
 
     const allowTrustedLoopback =
       isLoopbackHost(targetUrl.hostname) &&
@@ -131,7 +164,6 @@ export const atprotoProxyMiddleware = async (
       return;
     }
 
-    const nsid = req.path.replace(/^\/xrpc\//, '').split('/')[0];
     const outboundHeaders: Record<string, string> = {
       'x-aurora-proxied': '1',
       Accept:
@@ -170,8 +202,8 @@ export const atprotoProxyMiddleware = async (
                 session.pdsEndpoint
               );
               saUrl.searchParams.set('aud', targetDid);
-              if (nsid) saUrl.searchParams.set('lxm', nsid);
-              const saRes = await fetch(saUrl.toString(), {
+              saUrl.searchParams.set('lxm', nsid);
+              const saRes = await safeFetch(saUrl.toString(), {
                 headers: { Authorization: `Bearer ${session.accessToken}` },
                 signal: AbortSignal.timeout(3000),
               });
@@ -190,7 +222,7 @@ export const atprotoProxyMiddleware = async (
             iss: appviewDid || authPayload.did,
             sub: authPayload.did,
             aud: targetDid,
-            ...(nsid ? { lxm: nsid } : {}),
+            lxm: nsid,
             expiresInSec: 60,
           });
         }
@@ -212,13 +244,26 @@ export const atprotoProxyMiddleware = async (
       }
     }
 
-    const upstream = await fetch(targetUrl.toString(), {
+    const fetchOptions: RequestInit = {
       method: req.method,
       headers: outboundHeaders,
       body: requestBody,
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
-    });
+    };
+    const loopbackUrl = allowTrustedLoopback
+      ? buildUntaintedLoopbackUrl(targetUrl)
+      : null;
+    if (allowTrustedLoopback && !loopbackUrl) {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Invalid loopback service endpoint URL',
+      });
+      return;
+    }
+    const upstream = loopbackUrl
+      ? await fetch(loopbackUrl, fetchOptions)
+      : await safeFetch(targetUrl.toString(), fetchOptions);
 
     const contentType = upstream.headers.get('content-type') || undefined;
     if (contentType && !isContentTypeSafe(contentType)) {
@@ -237,11 +282,10 @@ export const atprotoProxyMiddleware = async (
     res.set(safeHeaders);
     res.setHeader('x-atproto-proxy-handled', 'remote');
     res.setHeader('x-atproto-proxy-target', `${targetDid}#${serviceId}`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
 
     const buf = Buffer.from(await upstream.arrayBuffer());
-    if (contentType) {
-      res.type(contentType);
-    }
+    res.type(contentType || 'application/octet-stream');
     res.status(upstream.status).send(buf);
   } catch (error) {
     console.error('[ATPROTO_PROXY] Error proxying XRPC request:', error);

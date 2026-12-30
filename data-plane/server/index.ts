@@ -193,7 +193,8 @@ async function start() {
                 await redisQueue.ack(event.messageId);
               } catch (error) {
                 console.error(
-                  `[DATA_PLANE] Error processing ${event.type} event:`,
+                  '[DATA_PLANE] Error processing %s event:',
+                  event.type,
                   error
                 );
                 await redisQueue.ack(event.messageId);

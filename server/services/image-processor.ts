@@ -48,7 +48,20 @@ function getBlobsBaseDir(): string {
 }
 
 function sanitizeSegment(seg: string): string {
-  return seg.replace(/[^a-zA-Z0-9._:-]/g, '_');
+  return path.basename(seg).replace(/[^a-zA-Z0-9._:-]/g, '_');
+}
+
+function resolveSafeChildPath(baseDir: string, ...segments: string[]): string {
+  const resolvedBase = path.resolve(baseDir);
+  const safeSegments = segments.map(sanitizeSegment);
+  const resolvedTarget = path.resolve(resolvedBase, ...safeSegments);
+  if (
+    resolvedTarget !== resolvedBase &&
+    !resolvedTarget.startsWith(resolvedBase + path.sep)
+  ) {
+    throw new Error('Invalid blob storage path');
+  }
+  return resolvedTarget;
 }
 
 export class ImageProcessorService {
@@ -85,12 +98,14 @@ export class ImageProcessorService {
     data: Buffer,
     mimeType: string = 'application/octet-stream'
   ): Promise<string> {
-    const dir = path.join(getBlobsBaseDir(), sanitizeSegment(did));
+    const baseDir = getBlobsBaseDir();
+    const dir = resolveSafeChildPath(baseDir, did);
     await fs.promises.mkdir(dir, { recursive: true });
-    const filePath = path.join(dir, sanitizeSegment(cid));
+    const filePath = resolveSafeChildPath(baseDir, did, cid);
     await fs.promises.writeFile(filePath, data);
+    const metaPath = resolveSafeChildPath(baseDir, did, `${cid}.meta.json`);
     await fs.promises.writeFile(
-      `${filePath}.meta.json`,
+      metaPath,
       JSON.stringify({ mimeType, size: data.length })
     );
     return filePath;
@@ -103,17 +118,15 @@ export class ImageProcessorService {
     did: string,
     cid: string
   ): Promise<{ buffer: Buffer; mimeType: string } | null> {
-    const filePath = path.join(
-      getBlobsBaseDir(),
-      sanitizeSegment(did),
-      sanitizeSegment(cid)
-    );
+    const baseDir = getBlobsBaseDir();
+    const filePath = resolveSafeChildPath(baseDir, did, cid);
+    const metaPath = resolveSafeChildPath(baseDir, did, `${cid}.meta.json`);
     try {
       const buffer = await fs.promises.readFile(filePath);
       let mimeType = 'application/octet-stream';
       try {
         const meta = JSON.parse(
-          await fs.promises.readFile(`${filePath}.meta.json`, 'utf8')
+          await fs.promises.readFile(metaPath, 'utf8')
         ) as { mimeType?: string };
         if (meta.mimeType) mimeType = meta.mimeType;
       } catch {

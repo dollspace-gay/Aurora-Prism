@@ -8,6 +8,26 @@ import { storage } from '../../../storage';
 import { requireAuthDid } from '../utils/auth-helpers';
 import { handleError } from '../utils/error-handler';
 import { registerPushSchema, unregisterPushSchema } from '../schemas';
+import { isUrlSafeToFetch } from '../../../utils/security';
+import { isLoopbackHost } from '../../../utils/atproto-keys';
+
+function isAllowedWebPushEndpoint(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return false;
+    }
+    if (
+      process.env.ALLOW_LOOPBACK_WEBPUSH === 'true' &&
+      isLoopbackHost(parsed.hostname)
+    ) {
+      return true;
+    }
+    return isUrlSafeToFetch(urlStr);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Register a push notification subscription
@@ -18,6 +38,22 @@ export async function registerPush(req: Request, res: Response): Promise<void> {
     const params = registerPushSchema.parse(req.body);
     const userDid = await requireAuthDid(req, res);
     if (!userDid) return;
+
+    const webEndpoint =
+      params.endpoint ||
+      (params.platform === 'web' &&
+      (params.token.startsWith('http://') ||
+        params.token.startsWith('https://'))
+        ? params.token
+        : undefined);
+
+    if (webEndpoint && !isAllowedWebPushEndpoint(webEndpoint)) {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Push endpoint URL failed SSRF safety validation',
+      });
+      return;
+    }
 
     // Validate serviceDid matches this AppView's DID (if configured)
     // For now, we accept any serviceDid as this AppView handles push for all users

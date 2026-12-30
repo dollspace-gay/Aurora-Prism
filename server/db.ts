@@ -21,10 +21,21 @@ if (!process.env.DATABASE_URL) {
 const databaseUrl = process.env.DATABASE_URL;
 
 // Auto-detect: Use standard pg driver for local/Docker PostgreSQL, Neon for cloud
-const isNeonDatabase =
-  databaseUrl.includes('.neon.tech') ||
-  databaseUrl.includes('neon.tech') ||
-  databaseUrl.includes('pooler.supabase.com'); // Neon-based services
+function isNeonConnectionUrl(urlStr: string): boolean {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return (
+      host === 'neon.tech' ||
+      host.endsWith('.neon.tech') ||
+      host === 'pooler.supabase.com' ||
+      host.endsWith('.pooler.supabase.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const isNeonDatabase = isNeonConnectionUrl(databaseUrl);
 
 // Type for database connection
 export type DbConnection =

@@ -61,7 +61,7 @@ export class RedisAdapter implements InputAdapter {
           `[${this.getName()}] READONLY error - connected to replica instead of master. Check REDIS_URL configuration.`
         );
       }
-      console.error(`[${this.getName()}] Redis error:`, error);
+      console.error('[%s] Redis error:', this.getName(), error);
     });
 
     // Ensure consumer group exists
@@ -111,7 +111,8 @@ export class RedisAdapter implements InputAdapter {
         }
       } catch (error) {
         console.error(
-          `[${this.getName()}] Error checking pending messages:`,
+          '[%s] Error checking pending messages:',
+          this.getName(),
           error
         );
       }
@@ -146,7 +147,7 @@ export class RedisAdapter implements InputAdapter {
         );
       }
     } catch (error) {
-      console.warn(`[${this.getName()}] Could not verify Redis role:`, error);
+      console.warn('[%s] Could not verify Redis role:', this.getName(), error);
     }
   }
 
@@ -172,7 +173,8 @@ export class RedisAdapter implements InputAdapter {
         );
       } else {
         console.error(
-          `[${this.getName()}] Error creating consumer group:`,
+          '[%s] Error creating consumer group:',
+          this.getName(),
           error
         );
         throw error;
@@ -201,7 +203,9 @@ export class RedisAdapter implements InputAdapter {
             errorCount = 0; // Reset error counter on success
           } catch (error) {
             console.error(
-              `[${this.getName()}] Error processing event (messageId: ${event.messageId}):`,
+              '[%s] Error processing event (messageId: %s):',
+              this.getName(),
+              event.messageId,
               error
             );
             errorCount++;
@@ -226,7 +230,7 @@ export class RedisAdapter implements InputAdapter {
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
       } catch (error) {
-        console.error(`[${this.getName()}] Error in consume loop:`, error);
+        console.error('[%s] Error in consume loop:', this.getName(), error);
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     }
@@ -275,7 +279,7 @@ export class RedisAdapter implements InputAdapter {
 
             events.push({ event, messageId });
           } catch (error) {
-            console.error(`[${this.getName()}] Error parsing message:`, error);
+            console.error('[%s] Error parsing message:', this.getName(), error);
             // Acknowledge malformed messages
             await this.redis.xack(
               this.streamKey,
@@ -295,7 +299,7 @@ export class RedisAdapter implements InputAdapter {
           `[${this.getName()}] READONLY error - Redis is configured as a read-only replica. XREADGROUP requires write access. Please connect to the master Redis instance.`
         );
       } else {
-        console.error(`[${this.getName()}] Error consuming events:`, error);
+        console.error('[%s] Error consuming events:', this.getName(), error);
       }
       return [];
     }

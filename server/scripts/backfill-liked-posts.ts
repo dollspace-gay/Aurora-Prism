@@ -108,7 +108,7 @@ async function backfillLikedPosts(userDid: string) {
             } else {
               const message =
                 error instanceof Error ? error.message : String(error);
-              console.error(`[BACKFILL] Error fetching ${postUri}:`, message);
+              console.error('[BACKFILL] Error fetching %s:', postUri, message);
               failedCount++;
             }
           }

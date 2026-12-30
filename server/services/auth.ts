@@ -502,7 +502,8 @@ export class AuthService {
       return true;
     } catch (error) {
       console.error(
-        `[AUTH] Signature verification failed for DID ${signingDid}:`,
+        '[AUTH] Signature verification failed for DID %s:',
+        signingDid,
         error
       );
       return false;

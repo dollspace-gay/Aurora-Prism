@@ -69,7 +69,8 @@ export class PDSClient {
       return session.did;
     } catch (error) {
       console.error(
-        `[PDS_CLIENT] Error verifying token for ${expectedDid}:`,
+        '[PDS_CLIENT] Error verifying token for %s:',
+        expectedDid,
         error
       );
       return null;

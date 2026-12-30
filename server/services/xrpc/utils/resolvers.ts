@@ -21,7 +21,8 @@ export async function resolveDidDocument(did: string): Promise<unknown | null> {
     return null;
   } catch (error) {
     console.error(
-      `[PREFERENCES] Error resolving DID document for ${did}:`,
+      '[PREFERENCES] Error resolving DID document for %s:',
+      did,
       error
     );
     return null;
@@ -254,7 +255,8 @@ export async function getUserPdsEndpoint(
     return null;
   } catch (error) {
     console.error(
-      `[PDS_DISCOVERY] Error resolving PDS endpoint for ${userDid}:`,
+      '[PDS_DISCOVERY] Error resolving PDS endpoint for %s:',
+      userDid,
       error
     );
     return null;

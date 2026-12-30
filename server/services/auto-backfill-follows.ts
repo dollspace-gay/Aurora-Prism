@@ -102,7 +102,8 @@ export class AutoBackfillFollowsService {
       return true;
     } catch (error) {
       console.error(
-        `[AUTO_BACKFILL_FOLLOWS] Error checking user ${userDid}:`,
+        '[AUTO_BACKFILL_FOLLOWS] Error checking user %s:',
+        userDid,
         error
       );
       return false;
@@ -169,7 +170,8 @@ export class AutoBackfillFollowsService {
         console.log('[AUTO_BACKFILL_FOLLOWS] Complete for %s!', userDid);
       } catch (error) {
         console.error(
-          `[AUTO_BACKFILL_FOLLOWS] Fatal error for ${userDid}:`,
+          '[AUTO_BACKFILL_FOLLOWS] Fatal error for %s:',
+          userDid,
           error
         );
       } finally {
@@ -468,7 +470,8 @@ export class AutoBackfillFollowsService {
               } else {
                 // Unexpected error - log full details
                 console.error(
-                  `[AUTO_BACKFILL_FOLLOWS] Unexpected error fetching follow record from ${followerDid}:`,
+                  '[AUTO_BACKFILL_FOLLOWS] Unexpected error fetching follow record from %s:',
+                  followerDid,
                   {
                     message: msg,
                     status,
@@ -640,7 +643,8 @@ export class AutoBackfillFollowsService {
                   // Profile doesn't exist, skip silently
                 } else {
                   console.error(
-                    `[AUTO_BACKFILL_FOLLOWS] Error fetching profile ${did}:`,
+                    '[AUTO_BACKFILL_FOLLOWS] Error fetching profile %s:',
+                    did,
                     msg
                   );
                 }
@@ -776,7 +780,8 @@ export class AutoBackfillFollowsService {
                   // Silently skip individual post errors (e.g., duplicates)
                   if (!hasErrorCode(error, '23505')) {
                     console.error(
-                      `[AUTO_BACKFILL_FOLLOWS] Error processing post from ${followedDid}:`,
+                      '[AUTO_BACKFILL_FOLLOWS] Error processing post from %s:',
+                      followedDid,
                       getErrorMessage(error)
                     );
                   }
@@ -791,7 +796,8 @@ export class AutoBackfillFollowsService {
               cursor = response.data.cursor;
             } catch (error: unknown) {
               console.error(
-                `[AUTO_BACKFILL_FOLLOWS] Error listing posts for ${followedDid}:`,
+                '[AUTO_BACKFILL_FOLLOWS] Error listing posts for %s:',
+                followedDid,
                 getErrorMessage(error)
               );
               break;
@@ -804,7 +810,8 @@ export class AutoBackfillFollowsService {
           );
         } catch (error: unknown) {
           console.error(
-            `[AUTO_BACKFILL_FOLLOWS] Error backfilling posts for ${followedDid}:`,
+            '[AUTO_BACKFILL_FOLLOWS] Error backfilling posts for %s:',
+            followedDid,
             getErrorMessage(error)
           );
           usersFailed++;
@@ -933,7 +940,8 @@ export class AutoBackfillFollowsService {
               // Silently skip duplicates
               if (!hasErrorCode(error, '23505')) {
                 console.error(
-                  `[AUTO_BACKFILL_FOLLOWS] Error processing post from ${followedDid}:`,
+                  '[AUTO_BACKFILL_FOLLOWS] Error processing post from %s:',
+                  followedDid,
                   getErrorMessage(error)
                 );
               }
@@ -948,7 +956,8 @@ export class AutoBackfillFollowsService {
           cursor = response.data.cursor;
         } catch (error: unknown) {
           console.error(
-            `[AUTO_BACKFILL_FOLLOWS] Error listing posts for ${followedDid}:`,
+            '[AUTO_BACKFILL_FOLLOWS] Error listing posts for %s:',
+            followedDid,
             getErrorMessage(error)
           );
           break;

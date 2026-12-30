@@ -765,7 +765,8 @@ export class OptimizedHydrator {
       }
     } catch (error) {
       console.error(
-        `[OPTIMIZED_HYDRATION] Error invalidating cache for ${postUri}:`,
+        '[OPTIMIZED_HYDRATION] Error invalidating cache for %s:',
+        postUri,
         error
       );
     }

@@ -106,11 +106,15 @@ export class DirectAdapter implements InputAdapter {
               await this.eventHandler(event);
             }
           } catch (error) {
-            console.error(`[${this.getName()}] Error processing event:`, error);
+            console.error(
+              '[%s] Error processing event:',
+              this.getName(),
+              error
+            );
           }
         }
       } catch (error) {
-        console.error(`[${this.getName()}] Error in processing loop:`, error);
+        console.error('[%s] Error in processing loop:', this.getName(), error);
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     }

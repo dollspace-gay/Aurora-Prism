@@ -83,7 +83,8 @@ export class AutoBackfillLikesService {
       return true;
     } catch (error) {
       console.error(
-        `[AUTO_BACKFILL_LIKES] Error checking user ${userDid}:`,
+        '[AUTO_BACKFILL_LIKES] Error checking user %s:',
+        userDid,
         error
       );
       return false;
@@ -260,7 +261,8 @@ export class AutoBackfillLikesService {
                     skippedCount++;
                   } else {
                     console.error(
-                      `[AUTO_BACKFILL_LIKES] Error fetching ${postUri}:`,
+                      '[AUTO_BACKFILL_LIKES] Error fetching %s:',
+                      postUri,
                       msg
                     );
                     failedCount++;
@@ -290,7 +292,8 @@ export class AutoBackfillLikesService {
         );
       } catch (error) {
         console.error(
-          `[AUTO_BACKFILL_LIKES] Fatal error for ${userDid}:`,
+          '[AUTO_BACKFILL_LIKES] Fatal error for %s:',
+          userDid,
           error
         );
       } finally {

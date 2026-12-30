@@ -133,7 +133,8 @@ export class EnhancedHydrator {
         );
         if (missingReplyUris.length > 0) {
           console.warn(
-            `[HYDRATION] ${missingReplyUris.length} reply posts not found in database:`,
+            '[HYDRATION] %s reply posts not found in database:',
+            missingReplyUris.length,
             missingReplyUris
           );
         }
@@ -197,7 +198,8 @@ export class EnhancedHydrator {
       const foundDids = new Set(actorsData.map((a) => a.did));
       const missingDids = actorDidsArray.filter((did) => !foundDids.has(did));
       console.warn(
-        `[ENHANCED_HYDRATION] ${missingDids.length} actors missing from database:`,
+        '[ENHANCED_HYDRATION] %s actors missing from database:',
+        missingDids.length,
         missingDids
       );
     }

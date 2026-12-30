@@ -3282,7 +3282,8 @@ export class EventProcessor {
         return;
       }
       console.error(
-        `[EVENT_PROCESSOR] Error processing generic record ${uri}:`,
+        '[EVENT_PROCESSOR] Error processing generic record %s:',
+        uri,
         error
       );
     }

@@ -55,7 +55,8 @@ export class AutoBackfillNotificationsService {
       return true;
     } catch (error) {
       console.error(
-        `[AUTO_BACKFILL_NOTIFICATIONS] Error checking user ${userDid}:`,
+        '[AUTO_BACKFILL_NOTIFICATIONS] Error checking user %s:',
+        userDid,
         error
       );
       return false;
@@ -112,7 +113,8 @@ export class AutoBackfillNotificationsService {
         console.log('[AUTO_BACKFILL_NOTIFICATIONS] Complete for %s!', userDid);
       } catch (error) {
         console.error(
-          `[AUTO_BACKFILL_NOTIFICATIONS] Fatal error for ${userDid}:`,
+          '[AUTO_BACKFILL_NOTIFICATIONS] Fatal error for %s:',
+          userDid,
           error
         );
       } finally {
@@ -311,7 +313,8 @@ export class AutoBackfillNotificationsService {
               }
             } catch (error: unknown) {
               console.error(
-                `[AUTO_BACKFILL_NOTIFICATIONS] Error processing post ${post.uri}:`,
+                '[AUTO_BACKFILL_NOTIFICATIONS] Error processing post %s:',
+                post.uri,
                 getErrorMessage(error)
               );
             }

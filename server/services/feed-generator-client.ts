@@ -189,7 +189,8 @@ export class FeedGeneratorClient {
           responseKeys: data ? Object.keys(data) : [],
         };
         console.error(
-          `[FeedGenClient] Invalid response format from feed generator ${serviceEndpoint}:`,
+          '[FeedGenClient] Invalid response format from feed generator %s:',
+          serviceEndpoint,
           safeMetadata
         );
         console.error('[FeedGenClient] Parse error:', parseError);
@@ -314,7 +315,8 @@ export class FeedGeneratorClient {
           }
         } catch (error) {
           console.warn(
-            `[FeedGenClient] Error fetching post ${uri}:`,
+            '[FeedGenClient] Error fetching post %s:',
+            uri,
             error instanceof Error ? error.message : error
           );
         }

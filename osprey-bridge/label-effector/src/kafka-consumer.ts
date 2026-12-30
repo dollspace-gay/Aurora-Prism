@@ -105,7 +105,10 @@ export class LabelConsumer {
       const label: OspreyLabel = labelData;
 
       console.log(
-        `[KAFKA] Received label from ${label.src}: ${label.val} → ${label.uri}`,
+        '[KAFKA] Received label from %s: %s → %s',
+        label.src,
+        label.val,
+        label.uri,
         {
           partition,
           offset: message.offset,

@@ -50,7 +50,7 @@ export function PDSFetcherStatus() {
       // Refresh stats after action
       await fetchStats();
     } catch (error) {
-      console.error(`Failed to ${action}:`, error);
+      console.error('Failed to %s:', action, error);
     } finally {
       setActionLoading(null);
     }

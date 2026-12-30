@@ -39,7 +39,9 @@ class InstanceModerationService {
     });
 
     console.log(
-      `[INSTANCE_MOD] Applied label '${params.labelValue}' to ${params.subject}`,
+      "[INSTANCE_MOD] Applied label '%s' to %s",
+      params.labelValue,
+      params.subject,
       {
         severity: labelConfig.severity,
         action: labelConfig.action,
@@ -77,7 +79,8 @@ class InstanceModerationService {
       }
     } catch (error) {
       console.error(
-        `[INSTANCE_MOD] Error deleting reference for ${subject}:`,
+        '[INSTANCE_MOD] Error deleting reference for %s:',
+        subject,
         error
       );
     }

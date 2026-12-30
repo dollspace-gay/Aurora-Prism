@@ -89,7 +89,8 @@ export class AdminAuthorizationService {
               }
             } catch (fetchError) {
               console.error(
-                `[ADMIN_AUTH] Fetch fallback failed for ${handle}:`,
+                '[ADMIN_AUTH] Fetch fallback failed for %s:',
+                handle,
                 fetchError
               );
             }
@@ -138,7 +139,8 @@ export class AdminAuthorizationService {
       return admin.length > 0;
     } catch (error) {
       console.error(
-        `[ADMIN_AUTH] Error checking admin status for ${did}:`,
+        '[ADMIN_AUTH] Error checking admin status for %s:',
+        did,
         error
       );
       return false;

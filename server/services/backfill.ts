@@ -363,7 +363,8 @@ export class BackfillService {
             // DID resolution timeouts are expected during backfill of suspended/deleted accounts
             // These events existed historically but the DIDs no longer resolve
             console.warn(
-              `[BACKFILL] Skipping event due to DID resolution timeout (seq: ${errObj?.event?.seq}):`,
+              '[BACKFILL] Skipping event due to DID resolution timeout (seq: %s):',
+              errObj?.event?.seq,
               {
                 type: errObj?.event?.['$type'],
                 did: errObj?.event?.did,

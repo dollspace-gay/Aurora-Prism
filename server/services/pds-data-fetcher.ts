@@ -80,32 +80,71 @@ export class PDSDataFetcher {
 
     const original = did;
 
-    // Remove all whitespace (spaces, tabs, newlines, etc.)
-    let cleaned = did.replace(/\s+/g, '');
+    // Remove all whitespace and collapse duplicate colons linearly (O(N), no ReDoS)
+    let compact = '';
+    let prevWasColon = false;
+    for (let i = 0; i < did.length; i++) {
+      const ch = did[i];
+      if (
+        ch === ' ' ||
+        ch === '\t' ||
+        ch === '\n' ||
+        ch === '\r' ||
+        ch === '\f' ||
+        ch === '\v'
+      ) {
+        continue;
+      }
+      if (ch === ':') {
+        if (prevWasColon) continue;
+        prevWasColon = true;
+      } else {
+        prevWasColon = false;
+      }
+      compact += ch;
+    }
 
-    // Remove any duplicate colons (e.g., did::plc: becomes did:plc:)
-    cleaned = cleaned.replace(/:+/g, ':');
+    // Trim leading punctuation [:;,._-] and trailing non-ASCII-alphanumeric chars linearly
+    const leadingTrimChars = ':;,._-';
+    let start = 0;
+    while (
+      start < compact.length &&
+      leadingTrimChars.includes(compact[start])
+    ) {
+      start++;
+    }
 
-    // Remove trailing colons, commas, and other punctuation
-    cleaned = cleaned.replace(/[:;,._-]+$/g, '');
+    let end = compact.length;
+    while (end > start) {
+      const code = compact.charCodeAt(end - 1);
+      const isAlnum =
+        (code >= 48 && code <= 57) ||
+        (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122);
+      if (isAlnum) break;
+      end--;
+    }
 
-    // Remove leading colons, commas, and other punctuation
-    cleaned = cleaned.replace(/^[:;,._-]+/g, '');
+    const cleaned = compact.slice(start, end);
 
-    // Remove any trailing non-alphanumeric characters (except in the identifier itself)
-    // This catches things like invisible characters, control characters, etc.
-    cleaned = cleaned.replace(/[^a-zA-Z0-9]+$/g, '');
-
-    // If cleaning changed the DID, log it with character codes for debugging
+    // If cleaning changed the DID, log a bounded preview with character codes for debugging
     if (cleaned !== original) {
-      const originalBytes = Array.from(original)
+      const previewOrig =
+        original.length > 128
+          ? `${original.slice(0, 128)}...(${original.length} chars)`
+          : original;
+      const previewClean =
+        cleaned.length > 128
+          ? `${cleaned.slice(0, 128)}...(${cleaned.length} chars)`
+          : cleaned;
+      const originalBytes = Array.from(original.slice(0, 128))
         .map((c) => c.charCodeAt(0))
         .join(',');
-      const cleanedBytes = Array.from(cleaned)
+      const cleanedBytes = Array.from(cleaned.slice(0, 128))
         .map((c) => c.charCodeAt(0))
         .join(',');
       console.warn(
-        `[PDS_FETCHER] Cleaned malformed DID: "${original}" → "${cleaned}"`
+        `[PDS_FETCHER] Cleaned malformed DID: "${previewOrig}" → "${previewClean}"`
       );
       console.warn(
         `[PDS_FETCHER] Character codes - Original: [${originalBytes}] Cleaned: [${cleanedBytes}]`
@@ -258,7 +297,8 @@ export class PDSDataFetcher {
               await eventProcessor.flushPendingUserCreationOps(cleanDid);
             } catch (error) {
               console.error(
-                `[PDS_FETCHER] Failed to create minimal user record for ${entry.did}:`,
+                '[PDS_FETCHER] Failed to create minimal user record for %s:',
+                entry.did,
                 error
               );
             }
@@ -297,7 +337,9 @@ export class PDSDataFetcher {
       } catch (error) {
         const identifier = entry.uri || this.sanitizeDID(entry.did);
         console.error(
-          `[PDS_FETCHER] Error processing ${entry.type} ${identifier}:`,
+          '[PDS_FETCHER] Error processing %s %s:',
+          entry.type,
+          identifier,
           error
         );
       }

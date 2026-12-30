@@ -28,7 +28,38 @@ import { onDemandBackfill } from '../../on-demand-backfill';
 export async function getProfile(req: Request, res: Response): Promise<void> {
   try {
     const params = getProfileSchema.parse(req.query);
-    const actor = params.actor;
+    const actor = params.actor.trim();
+
+    let isValidActorId = false;
+    if (actor.length > 0 && actor.length <= 2048) {
+      if (actor.startsWith('did:')) {
+        isValidActorId =
+          /^did:[a-z0-9]+:[a-zA-Z0-9._:%-]+$/i.test(actor) &&
+          !actor.endsWith(':') &&
+          !actor.endsWith('%');
+      } else if (actor.length <= 253) {
+        const labels = actor.split('.');
+        isValidActorId =
+          labels.length >= 2 &&
+          /^[a-zA-Z]{2,63}$/.test(labels[labels.length - 1]) &&
+          labels.every(
+            (lbl) =>
+              lbl.length >= 1 &&
+              lbl.length <= 63 &&
+              !lbl.startsWith('-') &&
+              !lbl.endsWith('-') &&
+              /^[a-zA-Z0-9-]+$/.test(lbl)
+          );
+      }
+    }
+
+    if (!isValidActorId) {
+      res.status(400).json({
+        error: 'InvalidRequest',
+        message: 'Invalid actor identifier format',
+      });
+      return;
+    }
 
     // Check if account exists locally and is inactive/takendown before building view
     const localUser = actor.startsWith('did:')

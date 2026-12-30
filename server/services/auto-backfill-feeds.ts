@@ -50,7 +50,8 @@ export class AutoBackfillFeedsService {
       return true;
     } catch (error) {
       console.error(
-        `[AUTO_BACKFILL_FEEDS] Error checking user ${userDid}:`,
+        '[AUTO_BACKFILL_FEEDS] Error checking user %s:',
+        userDid,
         error
       );
       return false;
@@ -107,7 +108,8 @@ export class AutoBackfillFeedsService {
         console.log('[AUTO_BACKFILL_FEEDS] Complete for %s!', userDid);
       } catch (error) {
         console.error(
-          `[AUTO_BACKFILL_FEEDS] Fatal error for ${userDid}:`,
+          '[AUTO_BACKFILL_FEEDS] Fatal error for %s:',
+          userDid,
           error
         );
       } finally {
@@ -248,7 +250,8 @@ export class AutoBackfillFeedsService {
               // Feed doesn't exist, skip silently
             } else {
               console.error(
-                `[AUTO_BACKFILL_FEEDS] Error fetching feed ${feedUri}:`,
+                '[AUTO_BACKFILL_FEEDS] Error fetching feed %s:',
+                feedUri,
                 getErrorMessage(error)
               );
             }
