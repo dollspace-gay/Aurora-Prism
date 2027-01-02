@@ -16,11 +16,19 @@
  *   0 when all regressions are resolved; 1 while any confirmed failure reproduces.
  */
 
+import zlib from 'zlib';
 import jwt from 'jsonwebtoken';
 import pg from 'pg';
 import Redis from 'ioredis';
 import WebSocket from 'ws';
 import { cborDecodeAll } from '@atproto/lex-cbor';
+import {
+  Repo,
+  MemoryBlockstore,
+  WriteOpAction,
+  blocksToCarFile,
+} from '@atproto/repo';
+import { Secp256k1Keypair } from '@atproto/crypto';
 import { lexicons } from '../../node_modules/@atproto/api/dist/client/lexicons.js';
 
 const APPVIEW_URL = process.env.APPVIEW_URL || 'http://127.0.0.1:15000';
@@ -31,7 +39,9 @@ const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:16379/0';
 const SESSION_SECRET = process.env.SESSION_SECRET || '';
 
 if (!SESSION_SECRET) {
-  console.error('ERROR: SESSION_SECRET env var is required to mint test sessions.');
+  console.error(
+    'ERROR: SESSION_SECRET env var is required to mint test sessions.'
+  );
   process.exit(2);
 }
 
@@ -50,7 +60,8 @@ const ADMIN = {
   did: 'did:plc:regadmin234567234567234c',
   handle: 'reg-admin.aurora.test',
 };
-const SAMPLE_CID = 'bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku';
+const SAMPLE_CID =
+  'bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku';
 
 const failures = [];
 
@@ -86,7 +97,10 @@ async function waitDrain(ms = 6000) {
       const p = await redis.xpending('firehose:events', 'firehose-processors');
       if (Number(p[0]) === 0) {
         await new Promise((r) => setTimeout(r, 120));
-        const p2 = await redis.xpending('firehose:events', 'firehose-processors');
+        const p2 = await redis.xpending(
+          'firehose:events',
+          'firehose-processors'
+        );
         if (Number(p2[0]) === 0) return;
       }
     } catch {
@@ -118,17 +132,32 @@ async function cleanFixtures() {
   for (const did of [ALICE.did, BOB.did, ADMIN.did]) {
     await db.query(`DELETE FROM likes WHERE user_did = $1`, [did]);
     await db.query(`DELETE FROM reposts WHERE user_did = $1`, [did]);
-    await db.query(`DELETE FROM post_viewer_states WHERE viewer_did = $1`, [did]);
-    await db.query(`DELETE FROM follows WHERE follower_did = $1 OR following_did = $1`, [did]);
+    await db.query(`DELETE FROM post_viewer_states WHERE viewer_did = $1`, [
+      did,
+    ]);
+    await db.query(
+      `DELETE FROM follows WHERE follower_did = $1 OR following_did = $1`,
+      [did]
+    );
     await db.query(`DELETE FROM list_blocks WHERE blocker_did = $1`, [did]);
     await db.query(`DELETE FROM lists WHERE creator_did = $1`, [did]);
     await db.query(`DELETE FROM starter_packs WHERE creator_did = $1`, [did]);
-    await db.query(`DELETE FROM labeler_services WHERE creator_did = $1`, [did]);
+    await db.query(`DELETE FROM labeler_services WHERE creator_did = $1`, [
+      did,
+    ]);
     await db.query(`DELETE FROM labels WHERE subject LIKE $1`, [`%${did}%`]);
-    await db.query(`DELETE FROM post_aggregations WHERE post_uri LIKE $1`, [`at://${did}/%`]);
-    await db.query(`DELETE FROM post_versions WHERE post_uri LIKE $1`, [`at://${did}/%`]);
+    await db.query(`DELETE FROM post_aggregations WHERE post_uri LIKE $1`, [
+      `at://${did}/%`,
+    ]);
+    await db.query(`DELETE FROM post_versions WHERE post_uri LIKE $1`, [
+      `at://${did}/%`,
+    ]);
     await db.query(`DELETE FROM feed_interactions WHERE user_did = $1`, [did]);
     await db.query(`DELETE FROM feed_items WHERE originator_did = $1`, [did]);
+    await db.query(`DELETE FROM osint_commit_proofs WHERE repo_did = $1`, [
+      did,
+    ]);
+    await db.query(`DELETE FROM osint_tombstones WHERE repo_did = $1`, [did]);
     await db.query(`DELETE FROM posts WHERE author_did = $1`, [did]);
     await db.query(`DELETE FROM sessions WHERE user_did = $1`, [did]);
     await db.query(`DELETE FROM users WHERE did = $1`, [did]);
@@ -143,7 +172,9 @@ async function cleanFixtures() {
   if (allKeys.length > 0) {
     await redis.del(...allKeys);
   }
-  await fetch(`${APPVIEW_URL}/api/cache/clear-hydration`, { method: 'POST' }).catch(() => {});
+  await fetch(`${APPVIEW_URL}/api/cache/clear-hydration`, {
+    method: 'POST',
+  }).catch(() => {});
 }
 
 async function req(path, { method = 'GET', token, headers = {}, body } = {}) {
@@ -162,7 +193,12 @@ async function req(path, { method = 'GET', token, headers = {}, body } = {}) {
   } catch {
     // non-json
   }
-  return { status: res.status, headers: Object.fromEntries(res.headers.entries()), text, json };
+  return {
+    status: res.status,
+    headers: Object.fromEntries(res.headers.entries()),
+    text,
+    json,
+  };
 }
 
 async function run() {
@@ -186,7 +222,8 @@ async function run() {
   check(
     'R02',
     'GET /.well-known/did.json includes #atproto verificationMethod public key',
-    Array.isArray(didDoc.json?.verificationMethod) && didDoc.json.verificationMethod.length > 0,
+    Array.isArray(didDoc.json?.verificationMethod) &&
+      didDoc.json.verificationMethod.length > 0,
     'verificationMethod array with #atproto Multikey',
     JSON.stringify(didDoc.json)
   );
@@ -210,7 +247,9 @@ async function run() {
     ],
   });
   await waitDrain();
-  const bobRow = await db.query(`SELECT handle FROM users WHERE did = $1`, [BOB.did]);
+  const bobRow = await db.query(`SELECT handle FROM users WHERE did = $1`, [
+    BOB.did,
+  ]);
   check(
     'R03',
     'processProfile preserves existing valid handle when PLC DID resolution returns null',
@@ -293,9 +332,12 @@ async function run() {
     ],
   });
   await waitDrain();
-  const bobProfile = await req(`/xrpc/app.bsky.actor.getProfile?actor=${BOB.did}`, {
-    token: aliceToken,
-  });
+  const bobProfile = await req(
+    `/xrpc/app.bsky.actor.getProfile?actor=${BOB.did}`,
+    {
+      token: aliceToken,
+    }
+  );
   check(
     'R05',
     'Authenticated app.bsky.actor.getProfile populates viewer.following',
@@ -325,7 +367,9 @@ async function run() {
   const aliceTimeline = await req('/xrpc/app.bsky.feed.getTimeline?limit=20', {
     token: aliceToken,
   });
-  const hasOwnPost = (aliceTimeline.json?.feed || []).some((f) => f.post?.uri === ownPostUri);
+  const hasOwnPost = (aliceTimeline.json?.feed || []).some(
+    (f) => f.post?.uri === ownPostUri
+  );
   check(
     'R06',
     'app.bsky.feed.getTimeline includes authenticated user own posts',
@@ -335,8 +379,12 @@ async function run() {
   );
 
   // R07: searchPosts & searchActors do not crash with HTTP 500
-  const sp = await req('/xrpc/app.bsky.feed.searchPosts?q=Regression', { token: aliceToken });
-  const sa = await req('/xrpc/app.bsky.actor.searchActors?q=Bob', { token: aliceToken });
+  const sp = await req('/xrpc/app.bsky.feed.searchPosts?q=Regression', {
+    token: aliceToken,
+  });
+  const sa = await req('/xrpc/app.bsky.actor.searchActors?q=Bob', {
+    token: aliceToken,
+  });
   check(
     'R07',
     'searchPosts and searchActors return HTTP 200 without pool.query / pg_trgm HTTP 500 crashes',
@@ -346,9 +394,12 @@ async function run() {
   );
 
   // R08: Malformed pagination cursor returns 400 InvalidRequest, not 500 DateTimeParseError
-  const badCursor = await req('/xrpc/app.bsky.feed.getTimeline?cursor=not-a-timestamp', {
-    token: aliceToken,
-  });
+  const badCursor = await req(
+    '/xrpc/app.bsky.feed.getTimeline?cursor=not-a-timestamp',
+    {
+      token: aliceToken,
+    }
+  );
   check(
     'R08',
     'Malformed pagination cursor returns HTTP 400 instead of unhandled HTTP 500',
@@ -392,9 +443,12 @@ async function run() {
   });
   await waitDrain();
   await fetch(`${APPVIEW_URL}/api/cache/clear-hydration`, { method: 'POST' });
-  const oooRead = await req(`/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(oooPostUri)}`, {
-    token: aliceToken,
-  });
+  const oooRead = await req(
+    `/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(oooPostUri)}`,
+    {
+      token: aliceToken,
+    }
+  );
   check(
     'R09',
     'Out-of-order like before post results in likeCount === 1 once post arrives',
@@ -439,7 +493,9 @@ async function run() {
     ],
   });
   await waitDrain();
-  const listRes = await req(`/xrpc/app.bsky.graph.getList?list=${encodeURIComponent(listUri)}`);
+  const listRes = await req(
+    `/xrpc/app.bsky.graph.getList?list=${encodeURIComponent(listUri)}`
+  );
   check(
     'R10',
     'Commit action="update" updates existing record fields instead of silently skipping on 23505',
@@ -450,7 +506,9 @@ async function run() {
 
   // R11: WebSocket dual-WebSocketServer upgrade collision (/xrpc/com.atproto.label.subscribeLabels & /ws)
   const labelWs = await new Promise((resolve) => {
-    const ws = new WebSocket(`${APPVIEW_WS}/xrpc/com.atproto.label.subscribeLabels`);
+    const ws = new WebSocket(
+      `${APPVIEW_WS}/xrpc/com.atproto.label.subscribeLabels`
+    );
     const timer = setTimeout(() => {
       try {
         ws.close();
@@ -487,7 +545,9 @@ async function run() {
   );
 
   const adminWs = await new Promise((resolve) => {
-    const ws = new WebSocket(`${APPVIEW_WS}/ws?token=${encodeURIComponent(adminToken)}`);
+    const ws = new WebSocket(
+      `${APPVIEW_WS}/ws?token=${encodeURIComponent(adminToken)}`
+    );
     const timer = setTimeout(() => {
       try {
         ws.close();
@@ -544,11 +604,31 @@ async function run() {
   await waitDrain();
 
   const lexiconTargets = [
-    ['app.bsky.notification.getPreferences', `/xrpc/app.bsky.notification.getPreferences`, bobToken],
-    ['app.bsky.labeler.getServices', `/xrpc/app.bsky.labeler.getServices?dids=${ALICE.did}`, aliceToken],
-    ['app.bsky.graph.searchStarterPacks', `/xrpc/app.bsky.graph.searchStarterPacks?q=Reg`, aliceToken],
-    ['app.bsky.unspecced.getPostThreadV2', `/xrpc/app.bsky.unspecced.getPostThreadV2?anchor=${encodeURIComponent(postUri)}`, aliceToken],
-    ['app.bsky.unspecced.getTrendingTopics', `/xrpc/app.bsky.unspecced.getTrendingTopics`, aliceToken],
+    [
+      'app.bsky.notification.getPreferences',
+      `/xrpc/app.bsky.notification.getPreferences`,
+      bobToken,
+    ],
+    [
+      'app.bsky.labeler.getServices',
+      `/xrpc/app.bsky.labeler.getServices?dids=${ALICE.did}`,
+      aliceToken,
+    ],
+    [
+      'app.bsky.graph.searchStarterPacks',
+      `/xrpc/app.bsky.graph.searchStarterPacks?q=Reg`,
+      aliceToken,
+    ],
+    [
+      'app.bsky.unspecced.getPostThreadV2',
+      `/xrpc/app.bsky.unspecced.getPostThreadV2?anchor=${encodeURIComponent(postUri)}`,
+      aliceToken,
+    ],
+    [
+      'app.bsky.unspecced.getTrendingTopics',
+      `/xrpc/app.bsky.unspecced.getTrendingTopics`,
+      aliceToken,
+    ],
   ];
   const lexErrors = [];
   for (const [nsid, path, tok] of lexiconTargets) {
@@ -573,14 +653,20 @@ async function run() {
     token: aliceToken,
     body: { actor: BOB.did },
   });
-  const bmRes = await req('/xrpc/app.bsky.bookmark.getBookmarks', { token: aliceToken });
+  const bmRes = await req('/xrpc/app.bsky.bookmark.getBookmarks', {
+    token: aliceToken,
+  });
   const reportToken = await mintSession(BOB.did, BOB.handle);
   const reportRes = await req('/xrpc/com.atproto.moderation.createReport', {
     method: 'POST',
     token: reportToken,
     body: {
       reasonType: 'com.atproto.moderation.defs#reasonSpam',
-      subject: { $type: 'com.atproto.repo.strongRef', uri: postUri, cid: SAMPLE_CID },
+      subject: {
+        $type: 'com.atproto.repo.strongRef',
+        uri: postUri,
+        cid: SAMPLE_CID,
+      },
     },
   });
   check(
@@ -626,7 +712,8 @@ async function run() {
   check(
     'R16',
     'getPosts returns newly indexed posts even when no post_aggregations row exists yet (Data-Plane leftJoin regression)',
-    zeroAggRes.status === 200 && zeroAggRes.json?.posts?.[0]?.uri === zeroAggUri,
+    zeroAggRes.status === 200 &&
+      zeroAggRes.json?.posts?.[0]?.uri === zeroAggUri,
     `HTTP 200 containing ${zeroAggUri}`,
     `HTTP ${zeroAggRes.status} posts=${JSON.stringify((zeroAggRes.json?.posts || []).map((p) => p.uri))}`
   );
@@ -677,11 +764,121 @@ async function run() {
     `HTTP ${malformedActorRes.status} (${r18Elapsed}ms) ${malformedActorRes.text.slice(0, 120)}`
   );
 
+  // R19: tools.aurora.osint.exportEvidencePackage decodes deleted CBOR record payloads from signed Repo v3 CAR blocks
+  // Previously, `mstCid instanceof CID` in osint-evidence-packager.ts evaluated to false across @atproto/repo's
+  // internal multiformats CID class vs top-level multiformats/cid, leaving verified_deleted_records_from_car.json
+  // without create/update record entries (recoveredCarRecordCount === 0 for created records).
+  const r19Store = new MemoryBlockstore();
+  const r19Key = await Secp256k1Keypair.create();
+  const r19Repo = await Repo.create(r19Store, ALICE.did, r19Key);
+  const r19Rkey = '3kr19carproof01';
+  const r19Path = `app.bsky.feed.post/${r19Rkey}`;
+  const r19Uri = `at://${ALICE.did}/${r19Path}`;
+  const r19Commit = await r19Repo.formatCommit(
+    [
+      {
+        action: WriteOpAction.Create,
+        collection: 'app.bsky.feed.post',
+        rkey: r19Rkey,
+        record: {
+          $type: 'app.bsky.feed.post',
+          text: 'R19 signed deleted record proof',
+          createdAt: new Date().toISOString(),
+        },
+      },
+    ],
+    r19Key
+  );
+  const [r19RootObj] = cborDecodeAll(
+    r19Commit.relevantBlocks.get(r19Commit.cid)
+  );
+  const r19CarBytes = await blocksToCarFile(
+    r19Commit.cid,
+    r19Commit.relevantBlocks
+  );
+  await db.query(
+    `INSERT INTO osint_commit_proofs (repo_did, commit_cid, rev, mst_root_cid, sig_base64, signing_did_key, signature_verified, ops_summary, car_slice_base64)
+     VALUES ($1, $2, $3, $4, $5, $6, true, $7::jsonb, $8)
+     ON CONFLICT DO NOTHING`,
+    [
+      ALICE.did,
+      r19Commit.cid.toString(),
+      r19Commit.rev,
+      r19RootObj.data.toString(),
+      Buffer.from(r19RootObj.sig).toString('base64'),
+      r19Key.did(),
+      JSON.stringify([{ action: 'create', path: r19Path, cid: null }]),
+      Buffer.from(r19CarBytes).toString('base64'),
+    ]
+  );
+  await db.query(
+    `INSERT INTO osint_tombstones (uri, repo_did, collection, rkey, record_snapshot)
+     VALUES ($1, $2, 'app.bsky.feed.post', $3, $4::jsonb)`,
+    [
+      r19Uri,
+      ALICE.did,
+      r19Rkey,
+      JSON.stringify({ text: 'R19 signed deleted record proof' }),
+    ]
+  );
+
+  const r19ZipRes = await fetch(
+    `${APPVIEW_URL}/xrpc/tools.aurora.osint.exportEvidencePackage`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phenomenon: 'deleted_content_provenance',
+        targetDid: ALICE.did,
+      }),
+    }
+  );
+  const r19Buf = Buffer.from(await r19ZipRes.arrayBuffer());
+  // Parse PKZIP Local File Headers to read proofs/verified_deleted_records_from_car.json
+  let r19DecodedJson = [];
+  let zipOffset = 0;
+  while (zipOffset + 30 <= r19Buf.length) {
+    const sig = r19Buf.readUInt32LE(zipOffset);
+    if (sig !== 0x04034b50) break;
+    const method = r19Buf.readUInt16LE(zipOffset + 8);
+    const compSize = r19Buf.readUInt32LE(zipOffset + 18);
+    const nameLen = r19Buf.readUInt16LE(zipOffset + 26);
+    const extraLen = r19Buf.readUInt16LE(zipOffset + 28);
+    const entryName = r19Buf
+      .subarray(zipOffset + 30, zipOffset + 30 + nameLen)
+      .toString('utf8');
+    const dataStart = zipOffset + 30 + nameLen + extraLen;
+    const compSlice = r19Buf.subarray(dataStart, dataStart + compSize);
+    if (entryName === 'proofs/verified_deleted_records_from_car.json') {
+      const rawBytes =
+        method === 8 ? zlib.inflateRawSync(compSlice) : compSlice;
+      r19DecodedJson = JSON.parse(rawBytes.toString('utf8'));
+      break;
+    }
+    zipOffset = dataStart + compSize;
+  }
+  const r19Entry = r19DecodedJson.find(
+    (e) => e.uri === r19Uri && e.action === 'create'
+  );
+  check(
+    'R19',
+    'tools.aurora.osint.exportEvidencePackage recovers deleted CBOR record payload directly from signed Repo v3 CAR block',
+    r19ZipRes.status === 200 &&
+      Boolean(r19Entry) &&
+      r19Entry.currentlyDeleted === true &&
+      r19Entry.ecdsaSignatureVerified === true &&
+      r19Entry.mstInclusionVerified === true &&
+      r19Entry.decodedRecordFromSignedCar?.text ===
+        'R19 signed deleted record proof',
+    'HTTP 200 PKZIP with verified_deleted_records_from_car entry matching R19 signed deleted record proof',
+    `HTTP ${r19ZipRes.status} entry=${JSON.stringify(r19Entry || null).slice(0, 220)}`
+  );
+
   await cleanFixtures();
   await redis.quit();
   await db.end();
 
-  const totalChecks = 18;
+  const totalChecks = 19;
   console.log(
     `\nCompleted ${totalChecks} regression checks: ${totalChecks - failures.length} PASS, ${failures.length} FAIL`
   );

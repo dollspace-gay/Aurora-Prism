@@ -4,6 +4,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { api } from '@/lib/api';
 import {
+  AlertTriangle,
+  Archive,
   CheckCircle2,
   Eye,
   FileSearch,
@@ -62,8 +64,19 @@ interface OsintOverview {
 export function OsintConsole() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'dossier' | 'provenance' | 'forensics'
+    'overview' | 'dossier' | 'provenance' | 'forensics' | 'threats'
   >('overview');
+
+  // Threat Heuristics & Bluesky T&S Evidence ZIP state
+  const [caseTitle, setCaseTitle] = useState('');
+  const [casePhenomenon, setCasePhenomenon] = useState(
+    'comprehensive_incident'
+  );
+  const [caseTargetUri, setCaseTargetUri] = useState('');
+  const [caseTargetDid, setCaseTargetDid] = useState('');
+  const [caseSuspectDids, setCaseSuspectDids] = useState('');
+  const [caseNotes, setCaseNotes] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
 
   const [liveAlerts, setLiveAlerts] = useState<
     Array<{
@@ -150,6 +163,153 @@ export function OsintConsole() {
     queryFn: () => api.get('/api/osint/cib'),
     enabled: activeTab === 'forensics',
   });
+
+  const { data: dogpileData } = useQuery<{
+    incidents: Array<{
+      targetUri: string;
+      targetDid: string;
+      targetPostDeleted: boolean;
+      targetTextPreview: string;
+      threatScore: number;
+      classification: string;
+      triggeredHeuristics: string[];
+      metrics: {
+        pileOnScore: number;
+        quoteToLikeRatio: number;
+        replyCount: number;
+        quoteCount: number;
+        likeCount: number;
+        distinctResponders: number;
+      };
+      socialDistance: {
+        strangerRatio: number;
+        strangerCount: number;
+      };
+      instigatorHubs: Array<{
+        hubDid: string;
+        raiderFollowerCount: number;
+        quoteUri: string | null;
+      }>;
+      hitAndRunTombstones: Array<{
+        uri: string;
+        repoDid: string;
+        textPreview: string;
+      }>;
+    }>;
+  }>({
+    queryKey: ['/api/osint/threats/dogpiles'],
+    queryFn: () => api.get('/api/osint/threats/dogpiles?minInteractions=2'),
+    enabled: activeTab === 'threats',
+  });
+
+  const { data: coordGraphData } = useQuery<{
+    coornetAdaptiveWindowMs: number;
+    appliedWindowMs: number;
+    totalBipartiteActions: number;
+    clusters: Array<{
+      clusterId: string;
+      memberCount: number;
+      edgeCount: number;
+      totalCoActions: number;
+      meanSimilarity: number;
+      sharedInfrastructure: {
+        sharedPdsHosts: string[];
+        sharedKeys: string[];
+        sharedTidClockIds: number[];
+      };
+      members: Array<{
+        did: string;
+        role: string;
+        eigenvectorCentrality: number;
+        weightedDegree: number;
+      }>;
+    }>;
+  }>({
+    queryKey: ['/api/osint/threats/coordination'],
+    queryFn: () => api.get('/api/osint/threats/coordination?minCoActions=2'),
+    enabled: activeTab === 'threats',
+  });
+
+  const { data: harassmentData } = useQuery<{
+    blockEvasionIncidents: Array<{
+      victimDid: string;
+      blockedDid: string;
+      suspectedAltDid: string;
+      interactionUri: string;
+      delayAfterBlockSeconds: number;
+      confidenceScore: number;
+      correlationSignals: string[];
+    }>;
+    weaponizedListIncidents: Array<{
+      targetDid: string;
+      listCount: number;
+      distinctCreators: number;
+      deletedItemCount: number;
+      severityScore: number;
+      flaggedLists: Array<{
+        listUri: string;
+        creatorDid: string;
+        listName: string;
+        deletedItem: boolean;
+        matchedTerms: string[];
+      }>;
+    }>;
+  }>({
+    queryKey: ['/api/osint/threats/harassment'],
+    queryFn: () => api.get('/api/osint/threats/harassment'),
+    enabled: activeTab === 'threats',
+  });
+
+  const downloadEvidenceZip = async (overrideParams?: {
+    caseTitle?: string;
+    phenomenon?: string;
+    targetUri?: string;
+    targetDid?: string;
+    suspectDids?: string[];
+    notes?: string;
+  }) => {
+    setExportBusy(true);
+    try {
+      const body = {
+        caseTitle: overrideParams?.caseTitle ?? (caseTitle.trim() || undefined),
+        phenomenon: overrideParams?.phenomenon ?? casePhenomenon,
+        targetUri:
+          overrideParams?.targetUri ?? (caseTargetUri.trim() || undefined),
+        targetDid:
+          overrideParams?.targetDid ?? (caseTargetDid.trim() || undefined),
+        suspectDids:
+          overrideParams?.suspectDids ??
+          (caseSuspectDids
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean) ||
+            undefined),
+        notes: overrideParams?.notes ?? (caseNotes.trim() || undefined),
+      };
+      const resp = await fetch('/api/osint/evidence/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) {
+        throw new Error(`Export failed (${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get('Content-Disposition') || '';
+      const fnameMatch = /filename="([^"]+)"/.exec(cd);
+      const filename = fnameMatch?.[1] || 'aurora-ts-evidence.zip';
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } finally {
+      setExportBusy(false);
+    }
+  };
 
   useEffect(() => {
     let es: EventSource | null = null;
@@ -368,6 +528,14 @@ export function OsintConsole() {
         >
           <Fingerprint className="h-4 w-4 mr-2" />
           CIB Bursts, Artifacts &amp; Media pHash
+        </Button>
+        <Button
+          variant={activeTab === 'threats' ? 'default' : 'outline'}
+          size="sm"
+          onClick={() => setActiveTab('threats')}
+        >
+          <AlertTriangle className="h-4 w-4 mr-2" />
+          Threat Heuristics &amp; T&amp;S ZIP
         </Button>
       </div>
 
@@ -799,6 +967,295 @@ export function OsintConsole() {
               )}
             </CardContent>
           </Card>
+        </div>
+      )}
+
+      {activeTab === 'threats' && (
+        <div className="space-y-6">
+          <Card className="border-primary/40">
+            <CardHeader>
+              <CardTitle className="text-lg flex items-center gap-2">
+                <Archive className="h-5 w-5 text-primary" />
+                Bluesky Trust &amp; Safety Forensic Evidence Bundle (.zip)
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-sm text-muted-foreground">
+                Packages signed Repo v3 <code>.car</code> commit blocks (proving
+                deleted posts &amp; edits via ECDSA + MST inclusion/deletion
+                proofs), DID/PLC audit lineage, dogpile/CooRnet/block-evasion
+                analytics, SHA-256 manifest, AppView ECDSA signature, and
+                offline <code>verify_evidence.mjs</code> verifier.
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <input
+                  className="px-3 py-2 rounded border border-border bg-background text-sm"
+                  placeholder="Case Title (e.g. Coordinated Raid on @victim)"
+                  value={caseTitle}
+                  onChange={(e) => setCaseTitle(e.target.value)}
+                />
+                <select
+                  className="px-3 py-2 rounded border border-border bg-background text-sm"
+                  value={casePhenomenon}
+                  onChange={(e) => setCasePhenomenon(e.target.value)}
+                >
+                  <option value="comprehensive_incident">
+                    Comprehensive Incident Bundle
+                  </option>
+                  <option value="cyber_mobbing_dogpile">
+                    Cyber Mobbing / Quote-Post Raid
+                  </option>
+                  <option value="coordinated_inauthentic_behavior">
+                    Coordinated Inauthentic Behavior (CIB)
+                  </option>
+                  <option value="block_evasion_harassment">
+                    Block-Evasion Sockpuppet Harassment
+                  </option>
+                  <option value="weaponized_lists">
+                    Weaponized Public Lists / Starter Packs
+                  </option>
+                  <option value="deleted_content_provenance">
+                    Deleted Post &amp; Edit Provenance
+                  </option>
+                </select>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <input
+                  className="px-3 py-2 rounded border border-border bg-background text-sm font-mono"
+                  placeholder="Target Post URI (optional, at://did:.../app.bsky.feed.post/...)"
+                  value={caseTargetUri}
+                  onChange={(e) => setCaseTargetUri(e.target.value)}
+                />
+                <input
+                  className="px-3 py-2 rounded border border-border bg-background text-sm font-mono"
+                  placeholder="Target / Victim DID or Handle (optional)"
+                  value={caseTargetDid}
+                  onChange={(e) => setCaseTargetDid(e.target.value)}
+                />
+              </div>
+              <input
+                className="w-full px-3 py-2 rounded border border-border bg-background text-sm font-mono"
+                placeholder="Suspect DIDs (optional, comma-separated)"
+                value={caseSuspectDids}
+                onChange={(e) => setCaseSuspectDids(e.target.value)}
+              />
+              <input
+                className="w-full px-3 py-2 rounded border border-border bg-background text-sm"
+                placeholder="Investigator Notes for REPORT.md (optional)"
+                value={caseNotes}
+                onChange={(e) => setCaseNotes(e.target.value)}
+              />
+              <Button
+                size="sm"
+                disabled={exportBusy}
+                onClick={() => void downloadEvidenceZip()}
+              >
+                <Archive className="h-4 w-4 mr-2" />
+                {exportBusy
+                  ? 'Packaging Signed .zip...'
+                  : 'Export Bluesky T&S Evidence .zip'}
+              </Button>
+            </CardContent>
+          </Card>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">
+                  Dogpile, Mobbing &amp; Quote-Post Raids
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3 max-h-[460px] overflow-y-auto text-xs font-mono">
+                {(dogpileData?.incidents || []).map((inc) => (
+                  <div
+                    key={inc.targetUri}
+                    className="p-3 rounded border border-destructive/40 bg-destructive/5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-destructive uppercase">
+                        {inc.classification} ({inc.threatScore}/100)
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          void downloadEvidenceZip({
+                            phenomenon: 'cyber_mobbing_dogpile',
+                            targetUri: inc.targetUri,
+                            targetDid: inc.targetDid,
+                          })
+                        }
+                      >
+                        Export .zip
+                      </Button>
+                    </div>
+                    <div className="break-all text-muted-foreground">
+                      {inc.targetUri}{' '}
+                      {inc.targetPostDeleted ? '(DELETED TARGET)' : ''}
+                    </div>
+                    <div>
+                      PileOn={inc.metrics.pileOnScore} · Q/L=
+                      {inc.metrics.quoteToLikeRatio} · &gt;=3-Hop Strangers=
+                      {Math.round(inc.socialDistance.strangerRatio * 100)}%
+                    </div>
+                    {inc.instigatorHubs.length > 0 && (
+                      <div className="text-amber-500">
+                        Instigator Hub: {inc.instigatorHubs[0].hubDid} (
+                        {inc.instigatorHubs[0].raiderFollowerCount} raiders)
+                      </div>
+                    )}
+                    {inc.hitAndRunTombstones.length > 0 && (
+                      <div className="text-amber-500">
+                        Hit-and-Run Deleted Replies/Quotes:{' '}
+                        {inc.hitAndRunTombstones.length}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {(dogpileData?.incidents || []).length === 0 && (
+                  <p className="text-sm font-sans text-muted-foreground">
+                    No dogpile or raid threads detected yet.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">
+                  CooRnet &amp; TF-IDF Co-Action Clusters
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3 max-h-[460px] overflow-y-auto text-xs font-mono">
+                {coordGraphData && (
+                  <div className="text-muted-foreground">
+                    CooRnet Adaptive Δt:{' '}
+                    {coordGraphData.coornetAdaptiveWindowMs}
+                    ms · Actions: {coordGraphData.totalBipartiteActions}
+                  </div>
+                )}
+                {(coordGraphData?.clusters || []).map((cl) => (
+                  <div
+                    key={cl.clusterId}
+                    className="p-3 rounded border border-amber-500/40 bg-amber-500/5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-amber-500">
+                        {cl.clusterId}: {cl.memberCount} actors (
+                        {cl.totalCoActions} co-actions)
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          void downloadEvidenceZip({
+                            phenomenon: 'coordinated_inauthentic_behavior',
+                            suspectDids: cl.members.map((m) => m.did),
+                          })
+                        }
+                      >
+                        Export .zip
+                      </Button>
+                    </div>
+                    <div>Mean Cosine Sim: {cl.meanSimilarity}</div>
+                    <div className="space-y-1">
+                      {cl.members.slice(0, 5).map((m) => (
+                        <div key={m.did} className="truncate">
+                          [{m.role}] {m.did} (ec={m.eigenvectorCentrality})
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                {(coordGraphData?.clusters || []).length === 0 && (
+                  <p className="text-sm font-sans text-muted-foreground">
+                    No multi-incident coordinated clusters above threshold.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">
+                  Block-Evasion &amp; Weaponized Lists
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3 max-h-[460px] overflow-y-auto text-xs font-mono">
+                {(harassmentData?.blockEvasionIncidents || []).map(
+                  (be, idx) => (
+                    <div
+                      key={`${be.interactionUri}-${idx}`}
+                      className="p-3 rounded border border-destructive/40 bg-destructive/5 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-destructive">
+                          Block Evasion ({be.confidenceScore}/100)
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            void downloadEvidenceZip({
+                              phenomenon: 'block_evasion_harassment',
+                              targetDid: be.victimDid,
+                              suspectDids: [be.blockedDid, be.suspectedAltDid],
+                            })
+                          }
+                        >
+                          Export .zip
+                        </Button>
+                      </div>
+                      <div className="truncate">Victim: {be.victimDid}</div>
+                      <div className="truncate">
+                        Blocked: {be.blockedDid} → Alt: {be.suspectedAltDid} (+
+                        {be.delayAfterBlockSeconds}s)
+                      </div>
+                      <div className="text-amber-500 break-all">
+                        {be.correlationSignals.join(', ')}
+                      </div>
+                    </div>
+                  )
+                )}
+                {(harassmentData?.weaponizedListIncidents || []).map((wl) => (
+                  <div
+                    key={wl.targetDid}
+                    className="p-3 rounded border border-amber-500/40 bg-amber-500/5 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-amber-500">
+                        Weaponized Lists ({wl.severityScore}/100)
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          void downloadEvidenceZip({
+                            phenomenon: 'weaponized_lists',
+                            targetDid: wl.targetDid,
+                          })
+                        }
+                      >
+                        Export .zip
+                      </Button>
+                    </div>
+                    <div className="truncate">Target: {wl.targetDid}</div>
+                    <div>
+                      {wl.listCount} lists ({wl.deletedItemCount} hit-and-run
+                      deleted items)
+                    </div>
+                  </div>
+                ))}
+                {(harassmentData?.blockEvasionIncidents || []).length === 0 &&
+                  (harassmentData?.weaponizedListIncidents || []).length ===
+                    0 && (
+                    <p className="text-sm font-sans text-muted-foreground">
+                      No block-evasion or weaponized list targeting detected.
+                    </p>
+                  )}
+              </CardContent>
+            </Card>
+          </div>
         </div>
       )}
     </div>

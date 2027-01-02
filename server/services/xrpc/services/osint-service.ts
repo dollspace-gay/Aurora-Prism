@@ -20,6 +20,10 @@
  * - tools.aurora.osint.deleteWatchlist
  * - tools.aurora.osint.getWatchlistMatches
  * - tools.aurora.osint.purgeSubject
+ * - tools.aurora.osint.detectDogpiles
+ * - tools.aurora.osint.detectCoordinationNetworks
+ * - tools.aurora.osint.detectHarassmentPatterns
+ * - tools.aurora.osint.exportEvidencePackage
  */
 
 import crypto from 'crypto';
@@ -39,6 +43,11 @@ import {
   osintIntelligence,
   type WatchlistRules,
 } from '../../osint-intelligence';
+import { osintThreatDetectors } from '../../osint-threat-detectors';
+import {
+  buildTrustAndSafetyEvidenceZip,
+  type EvidencePackageParams,
+} from '../../osint-evidence-packager';
 import { imageProcessor } from '../../image-processor';
 import { resolveActor } from '../utils/resolvers';
 import { getAuthenticatedDid, requireAuthDid } from '../utils/auth-helpers';
@@ -639,6 +648,194 @@ async function handlePurgeSubject(req: Request, res: Response): Promise<void> {
   }
 }
 
+async function handleDetectDogpiles(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const params = z
+      .object({
+        targetUri: z.string().optional(),
+        targetDid: z.string().optional(),
+        actor: z.string().optional(),
+        minInteractions: z.coerce.number().int().min(1).max(500).default(3),
+        limit: z.coerce.number().int().min(1).max(50).default(15),
+      })
+      .parse(req.query);
+
+    let resolvedDid = params.targetDid?.trim() || params.actor?.trim();
+    if (resolvedDid && !resolvedDid.startsWith('did:')) {
+      const resolved = await resolveActor(res, resolvedDid);
+      if (!resolved) return;
+      resolvedDid = resolved;
+    }
+
+    const result = await osintThreatDetectors.detectDogpilesAndRaids({
+      targetUri: params.targetUri?.trim() || undefined,
+      targetDid: resolvedDid || undefined,
+      minInteractions: params.minInteractions,
+      limit: params.limit,
+    });
+    res.json(result);
+  } catch (error) {
+    handleError(res, error, 'tools.aurora.osint.detectDogpiles');
+  }
+}
+
+async function handleDetectCoordinationNetworks(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const params = z
+      .object({
+        windowSeconds: z.coerce.number().int().min(1).max(86400).optional(),
+        adaptiveWindow: z
+          .enum(['true', 'false'])
+          .optional()
+          .transform((v) => (v === undefined ? undefined : v === 'true')),
+        minCoActions: z.coerce.number().int().min(1).max(100).default(2),
+        minClusterSize: z.coerce.number().int().min(2).max(200).default(2),
+        actorDid: z.string().optional(),
+        actor: z.string().optional(),
+        limit: z.coerce.number().int().min(1).max(50).default(20),
+      })
+      .parse(req.query);
+
+    let resolvedDid = params.actorDid?.trim() || params.actor?.trim();
+    if (resolvedDid && !resolvedDid.startsWith('did:')) {
+      const resolved = await resolveActor(res, resolvedDid);
+      if (!resolved) return;
+      resolvedDid = resolved;
+    }
+
+    const result = await osintThreatDetectors.detectCoordinationNetworks({
+      windowSeconds: params.windowSeconds,
+      adaptiveWindow:
+        params.adaptiveWindow ?? params.windowSeconds === undefined,
+      minCoActions: params.minCoActions,
+      minClusterSize: params.minClusterSize,
+      actorDid: resolvedDid || undefined,
+      limit: params.limit,
+    });
+    res.json(result);
+  } catch (error) {
+    handleError(res, error, 'tools.aurora.osint.detectCoordinationNetworks');
+  }
+}
+
+async function handleDetectHarassmentPatterns(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const params = z
+      .object({
+        targetDid: z.string().optional(),
+        actor: z.string().optional(),
+        evasionWindowHours: z.coerce.number().int().min(1).max(720).default(72),
+        limit: z.coerce.number().int().min(1).max(100).default(25),
+      })
+      .parse(req.query);
+
+    let resolvedDid = params.targetDid?.trim() || params.actor?.trim();
+    if (resolvedDid && !resolvedDid.startsWith('did:')) {
+      const resolved = await resolveActor(res, resolvedDid);
+      if (!resolved) return;
+      resolvedDid = resolved;
+    }
+
+    const result = await osintThreatDetectors.detectHarassmentPatterns({
+      targetDid: resolvedDid || undefined,
+      evasionWindowHours: params.evasionWindowHours,
+      limit: params.limit,
+    });
+    res.json(result);
+  } catch (error) {
+    handleError(res, error, 'tools.aurora.osint.detectHarassmentPatterns');
+  }
+}
+
+const evidencePhenomenonSchema = z.enum([
+  'cyber_mobbing_dogpile',
+  'coordinated_inauthentic_behavior',
+  'block_evasion_harassment',
+  'weaponized_lists',
+  'deleted_content_provenance',
+  'comprehensive_incident',
+]);
+
+async function handleExportEvidencePackage(
+  req: Request,
+  res: Response
+): Promise<void> {
+  try {
+    const source =
+      req.method === 'POST' && req.body && typeof req.body === 'object'
+        ? req.body
+        : req.query;
+
+    const parsed = z
+      .object({
+        caseTitle: z.string().max(240).optional(),
+        phenomenon: evidencePhenomenonSchema.optional(),
+        notes: z.string().max(4000).optional(),
+        targetUri: z.string().max(2048).optional(),
+        targetDid: z.string().max(2048).optional(),
+        suspectDids: z
+          .union([z.array(z.string()), z.string()])
+          .optional()
+          .transform((val) => {
+            if (!val) return undefined;
+            if (Array.isArray(val)) {
+              return val.map((s) => s.trim()).filter(Boolean);
+            }
+            return val
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }),
+        windowSeconds: z.coerce.number().int().min(1).max(86400).optional(),
+        minCoActions: z.coerce.number().int().min(1).max(100).optional(),
+      })
+      .parse(source);
+
+    let resolvedTargetDid = parsed.targetDid?.trim();
+    if (resolvedTargetDid && !resolvedTargetDid.startsWith('did:')) {
+      const resolved = await resolveActor(res, resolvedTargetDid);
+      if (!resolved) return;
+      resolvedTargetDid = resolved;
+    }
+
+    const pkgParams: EvidencePackageParams = {
+      caseTitle: parsed.caseTitle?.trim() || undefined,
+      phenomenon: parsed.phenomenon,
+      notes: parsed.notes?.trim() || undefined,
+      targetUri: parsed.targetUri?.trim() || undefined,
+      targetDid: resolvedTargetDid || undefined,
+      suspectDids: parsed.suspectDids,
+      windowSeconds: parsed.windowSeconds,
+      minCoActions: parsed.minCoActions,
+    };
+
+    const pkg = await buildTrustAndSafetyEvidenceZip(pkgParams);
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${pkg.filename}"`
+    );
+    res.setHeader('Content-Length', String(pkg.zipBuffer.length));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Aurora-Case-Id', pkg.caseId);
+    res.setHeader('X-Aurora-Evidence-Summary', JSON.stringify(pkg.summary));
+    res.status(200).end(pkg.zipBuffer);
+  } catch (error) {
+    handleError(res, error, 'tools.aurora.osint.exportEvidencePackage');
+  }
+}
+
 export function registerOsintRoutes(app: Express): void {
   // XRPC endpoints (/xrpc/tools.aurora.osint.*)
   app.get('/xrpc/tools.aurora.osint.getOverview', handleGetOverview);
@@ -673,6 +870,23 @@ export function registerOsintRoutes(app: Express): void {
     handleGetWatchlistMatches
   );
   app.post('/xrpc/tools.aurora.osint.purgeSubject', handlePurgeSubject);
+  app.get('/xrpc/tools.aurora.osint.detectDogpiles', handleDetectDogpiles);
+  app.get(
+    '/xrpc/tools.aurora.osint.detectCoordinationNetworks',
+    handleDetectCoordinationNetworks
+  );
+  app.get(
+    '/xrpc/tools.aurora.osint.detectHarassmentPatterns',
+    handleDetectHarassmentPatterns
+  );
+  app.get(
+    '/xrpc/tools.aurora.osint.exportEvidencePackage',
+    handleExportEvidencePackage
+  );
+  app.post(
+    '/xrpc/tools.aurora.osint.exportEvidencePackage',
+    handleExportEvidencePackage
+  );
 
   // Dashboard REST & real-time SSE mirrors (/api/osint/*)
   app.get('/api/osint/overview', handleGetOverview);
@@ -692,6 +906,11 @@ export function registerOsintRoutes(app: Express): void {
   app.delete('/api/osint/watchlists/:slug', handleDeleteWatchlist);
   app.get('/api/osint/watchlists/:slug/matches', handleGetWatchlistMatches);
   app.post('/api/osint/purge', handlePurgeSubject);
+  app.get('/api/osint/threats/dogpiles', handleDetectDogpiles);
+  app.get('/api/osint/threats/coordination', handleDetectCoordinationNetworks);
+  app.get('/api/osint/threats/harassment', handleDetectHarassmentPatterns);
+  app.get('/api/osint/evidence/export', handleExportEvidencePackage);
+  app.post('/api/osint/evidence/export', handleExportEvidencePackage);
 
   // Real-time Server-Sent Events stream for live watchlist hits
   app.get('/api/osint/alerts/stream', (req, res) => {
