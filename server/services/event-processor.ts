@@ -23,6 +23,7 @@ import { cacheService as globalCacheService } from '../../data-plane/server/serv
 import { recordValidation } from './record-validation';
 import { isValidDID, isValidCID } from '../utils/security';
 import { lexiconValidator } from './lexicon-validator';
+import { osintIntelligence } from './osint-intelligence';
 
 // Type for DID resolver (until it's refactored for DI)
 type DidResolverType = typeof globalDidResolver;
@@ -1176,6 +1177,24 @@ export class EventProcessor {
       time: typeof time === 'string' ? this.safeDate(time) : undefined,
     };
 
+    await osintIntelligence.recordCommitProof({
+      repoDid: repo,
+      rev: commitMetadata.rev,
+      since: typeof event.since === 'string' ? event.since : null,
+      seq: commitMetadata.seq,
+      time: commitMetadata.time,
+      commitCid:
+        typeof event.commitCid === 'string' ? event.commitCid : undefined,
+      proof: event.proof,
+      ops: Array.isArray(ops)
+        ? ops.map((o: any) => ({
+            action: String(o.action || ''),
+            path: String(o.path || ''),
+            cid: typeof o.cid === 'string' ? o.cid : null,
+          }))
+        : [],
+    });
+
     for (const op of ops) {
       const { action, path, cid } = op;
       const collection = path.split('/')[0];
@@ -1285,7 +1304,35 @@ export class EventProcessor {
               await this.processGenericRecord(uri, cid, repo, record);
               break;
           }
+
+          const rkey = path.split('/').slice(1).join('/');
+          await osintIntelligence.processRecordIntelligence({
+            uri,
+            cid,
+            repoDid: repo,
+            collection,
+            rkey,
+            record:
+              record && typeof record === 'object'
+                ? (record as Record<string, unknown>)
+                : {},
+            relayTime: commitMetadata.time,
+          });
         } else if (action === 'delete') {
+          const rkey = path.split('/').slice(1).join('/');
+          await osintIntelligence.captureDeleteTombstone({
+            uri,
+            repoDid: repo,
+            collection,
+            rkey,
+            rev: commitMetadata.rev,
+            commitCid:
+              event.proof?.commitCid ||
+              (typeof event.commitCid === 'string'
+                ? event.commitCid
+                : undefined),
+            seq: commitMetadata.seq,
+          });
           await this.processDelete(uri, collection);
         }
       } catch (error: unknown) {
@@ -1322,6 +1369,14 @@ export class EventProcessor {
         : undefined;
 
     try {
+      const existingBefore = await this.storage.getUser(did);
+      const previousHandle =
+        existingBefore?.handle &&
+        existingBefore.handle !== 'handle.invalid' &&
+        !existingBefore.handle.startsWith('did:')
+          ? existingBefore.handle
+          : null;
+
       if (!handle) {
         const resolved = await this.didResolver.resolveDIDToHandle(did);
         if (resolved && !resolved.startsWith('did:')) {
@@ -1330,19 +1385,22 @@ export class EventProcessor {
       }
 
       if (!handle) {
-        const existing = await this.storage.getUser(did);
-        if (
-          existing?.handle &&
-          existing.handle !== 'handle.invalid' &&
-          !existing.handle.startsWith('did:')
-        ) {
-          handle = existing.handle;
+        if (previousHandle) {
+          handle = previousHandle;
         } else {
           handle = 'handle.invalid';
         }
       }
 
       await this.storage.upsertUserHandle(did, handle);
+      if (handle !== 'handle.invalid' && handle !== previousHandle) {
+        await osintIntelligence.recordIdentityTransition({
+          did,
+          eventType: 'handle_change',
+          handle,
+          previousHandle,
+        });
+      }
       smartConsole.log(`[IDENTITY] Upserted handle for ${did} to ${handle}`);
     } catch (error) {
       smartConsole.error(
@@ -1378,6 +1436,12 @@ export class EventProcessor {
           status: normalizedStatus,
         });
       }
+      await osintIntelligence.recordIdentityTransition({
+        did,
+        eventType: 'account_status',
+        accountActive: isActive,
+        accountStatus: normalizedStatus || 'active',
+      });
       smartConsole.log(
         `[ACCOUNT] Account status updated: ${did} - active: ${isActive}, status: ${normalizedStatus || 'active'}`
       );

@@ -553,9 +553,14 @@ export class DIDResolver {
         return null;
       }
 
-      // Cache successful resolutions
+      // Cache successful resolutions and observe OSINT DID document transitions
       if (didDoc) {
         this.didDocumentCache.set(did, didDoc);
+        import('./osint-intelligence')
+          .then(({ osintIntelligence }) =>
+            osintIntelligence.observeResolvedDidDocument(did, didDoc!)
+          )
+          .catch(() => {});
       }
 
       return didDoc;

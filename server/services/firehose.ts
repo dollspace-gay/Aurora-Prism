@@ -327,6 +327,7 @@ export class FirehoseClient {
         this.lastEventTime = Date.now();
 
         // Cryptographically verify Repo v3 CAR root commit, MST proofs, and DID signing key signature
+        let commitProof = undefined;
         if (process.env.FIREHOSE_VERIFY_COMMITS !== 'false') {
           const verification = await commitVerifier.verifyFirehoseCommit({
             repo: commit.repo,
@@ -345,6 +346,7 @@ export class FirehoseClient {
             metricsService.incrementError();
             return;
           }
+          commitProof = verification.proof;
         }
 
         if (!commit.ops || commit.ops.length === 0) {
@@ -371,10 +373,15 @@ export class FirehoseClient {
 
         const event = {
           repo: commit.repo,
+          commitCid:
+            typeof commit.commit === 'string'
+              ? commit.commit
+              : commitProof?.commitCid,
           rev: commit.rev,
           since: commit.since ?? null,
           time: commit.time,
           seq: commit.seq ? String(commit.seq) : undefined,
+          proof: commitProof,
           ops: commit.ops.map((op) => {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Building dynamic event structure
             const baseOp: Record<string, any> = {

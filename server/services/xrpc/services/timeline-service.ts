@@ -25,6 +25,7 @@ import { contentFilter } from '../../content-filter';
 import { feedAlgorithm } from '../../feed-algorithm';
 import { feedGeneratorClient } from '../../feed-generator-client';
 import { dataPlaneClient } from '../../../../data-plane/client';
+import { osintIntelligence } from '../../osint-intelligence';
 
 /**
  * Get authenticated user's timeline
@@ -538,6 +539,41 @@ export async function getFeed(req: Request, res: Response): Promise<void> {
     // Get viewer DID for block filtering and proper serialization
     const viewerDid = await getAuthenticatedDid(req);
 
+    // Built-in OSINT Watchlist FeedGenerator short-circuit (`osint-<slug>`)
+    const osintSkeleton = await osintIntelligence.getWatchlistFeedSkeleton(
+      params.feed,
+      params.limit,
+      params.cursor
+    );
+    if (osintSkeleton) {
+      if (osintSkeleton.feed.length === 0) {
+        res.json({
+          feed: [],
+          ...(osintSkeleton.cursor ? { cursor: osintSkeleton.cursor } : {}),
+        });
+        return;
+      }
+      const wlPostUris = osintSkeleton.feed.map((item) => item.post);
+      const wlPosts = await storage.getPosts(wlPostUris);
+      const wlSerialized = await serializePosts(
+        wlPosts,
+        viewerDid || undefined,
+        req
+      );
+      const wlByUri = new Map(wlSerialized.map((p: any) => [p.uri, p]));
+      const wlFeed = osintSkeleton.feed
+        .map((item) => {
+          const hydrated = wlByUri.get(item.post);
+          return hydrated ? { post: hydrated } : null;
+        })
+        .filter(Boolean);
+      res.json({
+        feed: wlFeed,
+        ...(osintSkeleton.cursor ? { cursor: osintSkeleton.cursor } : {}),
+      });
+      return;
+    }
+
     // Call external feed generator service to get skeleton
     // Don't forward viewer's Authorization - it was issued for THIS AppView, not external services
     // Instead, let the client create a proper service token with feedGeneratorDid
@@ -852,6 +888,16 @@ export async function getFeedSkeleton(
   try {
     const params = getFeedSchema.parse(req.query);
     const viewerDid = await getAuthenticatedDid(req);
+
+    const osintSkeleton = await osintIntelligence.getWatchlistFeedSkeleton(
+      params.feed,
+      params.limit,
+      params.cursor
+    );
+    if (osintSkeleton) {
+      res.json(osintSkeleton);
+      return;
+    }
 
     const feedGen = await storage.getFeedGenerator(params.feed);
     if (!feedGen) {

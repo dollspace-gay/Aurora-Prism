@@ -12,6 +12,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import sharp from 'sharp';
+import { osintIntelligence } from './osint-intelligence';
 
 export type ImagePreset =
   | 'avatar'
@@ -108,6 +109,9 @@ export class ImageProcessorService {
       metaPath,
       JSON.stringify({ mimeType, size: data.length })
     );
+    await osintIntelligence
+      .analyzeAndIndexMedia({ did, cid, data, mimeType })
+      .catch(() => {});
     return filePath;
   }
 

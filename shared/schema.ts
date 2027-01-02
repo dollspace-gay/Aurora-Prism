@@ -10,6 +10,7 @@ import {
   serial,
   boolean,
   integer,
+  bigint,
   customType,
 } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
@@ -1472,6 +1473,226 @@ export const ozoneVerifications = pgTable('ozone_verifications', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+// ============================================================================
+// OSINT Intelligence & Cryptographic Provenance Tables
+// ============================================================================
+
+export const osintCommitProofs = pgTable(
+  'osint_commit_proofs',
+  {
+    id: serial('id').primaryKey(),
+    repoDid: varchar('repo_did', { length: 255 }).notNull(),
+    commitCid: varchar('commit_cid', { length: 255 }).notNull(),
+    rev: varchar('rev', { length: 64 }).notNull(),
+    sinceRev: varchar('since_rev', { length: 64 }),
+    mstRootCid: varchar('mst_root_cid', { length: 255 }),
+    prevDataCid: varchar('prev_data_cid', { length: 255 }),
+    sigBase64: text('sig_base64'),
+    signingDidKey: varchar('signing_did_key', { length: 255 }),
+    signatureVerified: boolean('signature_verified').default(false).notNull(),
+    seq: varchar('seq', { length: 64 }),
+    opsSummary: jsonb('ops_summary')
+      .$type<Array<{ action: string; path: string; cid?: string | null }>>()
+      .default([])
+      .notNull(),
+    carSliceBase64: text('car_slice_base64'),
+    relayTime: timestamp('relay_time'),
+    indexedAt: timestamp('indexed_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    repoCommitUniqueIdx: uniqueIndex('idx_osint_commit_proofs_repo_cid').on(
+      table.repoDid,
+      table.commitCid
+    ),
+    repoRevIdx: index('idx_osint_commit_proofs_repo_rev').on(
+      table.repoDid,
+      table.rev
+    ),
+  })
+);
+
+export const osintTombstones = pgTable(
+  'osint_tombstones',
+  {
+    id: serial('id').primaryKey(),
+    uri: varchar('uri', { length: 512 }).notNull(),
+    repoDid: varchar('repo_did', { length: 255 }).notNull(),
+    collection: varchar('collection', { length: 255 }).notNull(),
+    rkey: varchar('rkey', { length: 255 }).notNull(),
+    lastCid: varchar('last_cid', { length: 255 }),
+    recordSnapshot: jsonb('record_snapshot'),
+    originalCreatedAt: timestamp('original_created_at'),
+    deletedInRev: varchar('deleted_in_rev', { length: 64 }),
+    deleteCommitCid: varchar('delete_commit_cid', { length: 255 }),
+    deleteSeq: varchar('delete_seq', { length: 64 }),
+    deletedAt: timestamp('deleted_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    uriIdx: index('idx_osint_tombstones_uri').on(table.uri),
+    repoIdx: index('idx_osint_tombstones_repo').on(table.repoDid),
+    collectionIdx: index('idx_osint_tombstones_collection').on(
+      table.collection
+    ),
+    deletedAtIdx: index('idx_osint_tombstones_deleted_at').on(table.deletedAt),
+  })
+);
+
+export const osintIdentityEvents = pgTable(
+  'osint_identity_events',
+  {
+    id: serial('id').primaryKey(),
+    did: varchar('did', { length: 255 }).notNull(),
+    eventType: varchar('event_type', { length: 64 }).notNull(),
+    handle: varchar('handle', { length: 255 }),
+    previousHandle: varchar('previous_handle', { length: 255 }),
+    pdsEndpoint: text('pds_endpoint'),
+    pdsHost: varchar('pds_host', { length: 255 }),
+    signingKey: varchar('signing_key', { length: 255 }),
+    rotationKeys: jsonb('rotation_keys')
+      .$type<string[]>()
+      .default([])
+      .notNull(),
+    alsoKnownAs: jsonb('also_known_as').$type<string[]>().default([]).notNull(),
+    accountActive: boolean('account_active'),
+    accountStatus: varchar('account_status', { length: 64 }),
+    plcCid: varchar('plc_cid', { length: 255 }),
+    rawOperation: jsonb('raw_operation'),
+    observedAt: timestamp('observed_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    didIdx: index('idx_osint_identity_did').on(table.did),
+    handleIdx: index('idx_osint_identity_handle').on(table.handle),
+    pdsHostIdx: index('idx_osint_identity_pds_host').on(table.pdsHost),
+    signingKeyIdx: index('idx_osint_identity_signing_key').on(table.signingKey),
+    plcCidIdx: index('idx_osint_identity_plc_cid').on(table.did, table.plcCid),
+  })
+);
+
+export const osintTimingSignals = pgTable(
+  'osint_timing_signals',
+  {
+    id: serial('id').primaryKey(),
+    uri: varchar('uri', { length: 512 }).notNull(),
+    repoDid: varchar('repo_did', { length: 255 }).notNull(),
+    collection: varchar('collection', { length: 255 }).notNull(),
+    rkey: varchar('rkey', { length: 128 }).notNull(),
+    tidTimestampMs: bigint('tid_timestamp_ms', { mode: 'number' }),
+    tidClockId: integer('tid_clock_id'),
+    recordCreatedAtMs: bigint('record_created_at_ms', { mode: 'number' }),
+    relayTimeMs: bigint('relay_time_ms', { mode: 'number' }),
+    clockSkewMs: bigint('clock_skew_ms', { mode: 'number' }),
+    createdDriftMs: bigint('created_drift_ms', { mode: 'number' }),
+    targetUri: varchar('target_uri', { length: 512 }),
+    clientFingerprint: varchar('client_fingerprint', { length: 255 }),
+    indexedAt: timestamp('indexed_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    uriUniqueIdx: uniqueIndex('idx_osint_timing_uri').on(table.uri),
+    repoIdx: index('idx_osint_timing_repo').on(table.repoDid),
+    targetIdx: index('idx_osint_timing_target').on(table.targetUri),
+    indexedAtIdx: index('idx_osint_timing_indexed_at').on(table.indexedAt),
+  })
+);
+
+export const osintMediaForensics = pgTable(
+  'osint_media_forensics',
+  {
+    id: serial('id').primaryKey(),
+    did: varchar('did', { length: 255 }).notNull(),
+    cid: varchar('cid', { length: 255 }).notNull(),
+    sourceUri: varchar('source_uri', { length: 512 }),
+    mimeType: varchar('mime_type', { length: 128 }),
+    byteSize: integer('byte_size'),
+    sha256Hex: varchar('sha256_hex', { length: 64 }).notNull(),
+    dhashHex: varchar('dhash_hex', { length: 16 }),
+    ahashHex: varchar('ahash_hex', { length: 16 }),
+    width: integer('width'),
+    height: integer('height'),
+    format: varchar('format', { length: 32 }),
+    hasExif: boolean('has_exif').default(false).notNull(),
+    rawMetadata: jsonb('raw_metadata'),
+    indexedAt: timestamp('indexed_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    didCidUniqueIdx: uniqueIndex('idx_osint_media_did_cid').on(
+      table.did,
+      table.cid
+    ),
+    dhashIdx: index('idx_osint_media_dhash').on(table.dhashHex),
+    sha256Idx: index('idx_osint_media_sha256').on(table.sha256Hex),
+  })
+);
+
+export const osintArtifacts = pgTable(
+  'osint_artifacts',
+  {
+    id: serial('id').primaryKey(),
+    sourceUri: varchar('source_uri', { length: 512 }).notNull(),
+    repoDid: varchar('repo_did', { length: 255 }).notNull(),
+    artifactType: varchar('artifact_type', { length: 64 }).notNull(),
+    value: text('value').notNull(),
+    rawValue: text('raw_value'),
+    metadata: jsonb('metadata'),
+    observedAt: timestamp('observed_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    typeValueIdx: index('idx_osint_artifacts_type_val').on(
+      table.artifactType,
+      table.value
+    ),
+    repoIdx: index('idx_osint_artifacts_repo').on(table.repoDid),
+    sourceIdx: index('idx_osint_artifacts_source').on(table.sourceUri),
+  })
+);
+
+export const osintWatchlists = pgTable(
+  'osint_watchlists',
+  {
+    id: serial('id').primaryKey(),
+    slug: varchar('slug', { length: 128 }).notNull(),
+    name: varchar('name', { length: 255 }).notNull(),
+    description: text('description'),
+    createdBy: varchar('created_by', { length: 255 }).notNull(),
+    enabled: boolean('enabled').default(true).notNull(),
+    rules: jsonb('rules').notNull(),
+    feedUri: varchar('feed_uri', { length: 512 }),
+    matchCount: integer('match_count').default(0).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    slugUniqueIdx: uniqueIndex('idx_osint_watchlists_slug').on(table.slug),
+    feedUriIdx: index('idx_osint_watchlists_feed_uri').on(table.feedUri),
+  })
+);
+
+export const osintWatchlistMatches = pgTable(
+  'osint_watchlist_matches',
+  {
+    id: serial('id').primaryKey(),
+    watchlistId: integer('watchlist_id').notNull(),
+    uri: varchar('uri', { length: 512 }).notNull(),
+    repoDid: varchar('repo_did', { length: 255 }).notNull(),
+    collection: varchar('collection', { length: 255 }).notNull(),
+    matchedReasons: jsonb('matched_reasons')
+      .$type<string[]>()
+      .default([])
+      .notNull(),
+    recordPreview: text('record_preview'),
+    matchedAt: timestamp('matched_at').defaultNow().notNull(),
+  },
+  (table) => ({
+    watchlistUriUniqueIdx: uniqueIndex('idx_osint_wl_matches_unique').on(
+      table.watchlistId,
+      table.uri
+    ),
+    watchlistTimeIdx: index('idx_osint_wl_matches_time').on(
+      table.watchlistId,
+      table.matchedAt
+    ),
+  })
+);
+
 // Relations
 export const usersRelations = relations(users, ({ many }) => ({
   posts: many(posts),
@@ -1882,3 +2103,20 @@ export type VideoUpload = typeof videoUploads.$inferSelect;
 export type InsertVideoUpload = typeof videoUploads.$inferInsert;
 export type AgeAssuranceStateRow = typeof ageAssuranceStates.$inferSelect;
 export type FeedInteraction = typeof feedInteractions.$inferSelect;
+export type OsintCommitProof = typeof osintCommitProofs.$inferSelect;
+export type InsertOsintCommitProof = typeof osintCommitProofs.$inferInsert;
+export type OsintTombstone = typeof osintTombstones.$inferSelect;
+export type InsertOsintTombstone = typeof osintTombstones.$inferInsert;
+export type OsintIdentityEvent = typeof osintIdentityEvents.$inferSelect;
+export type InsertOsintIdentityEvent = typeof osintIdentityEvents.$inferInsert;
+export type OsintTimingSignal = typeof osintTimingSignals.$inferSelect;
+export type InsertOsintTimingSignal = typeof osintTimingSignals.$inferInsert;
+export type OsintMediaForensic = typeof osintMediaForensics.$inferSelect;
+export type InsertOsintMediaForensic = typeof osintMediaForensics.$inferInsert;
+export type OsintArtifact = typeof osintArtifacts.$inferSelect;
+export type InsertOsintArtifact = typeof osintArtifacts.$inferInsert;
+export type OsintWatchlist = typeof osintWatchlists.$inferSelect;
+export type InsertOsintWatchlist = typeof osintWatchlists.$inferInsert;
+export type OsintWatchlistMatch = typeof osintWatchlistMatches.$inferSelect;
+export type InsertOsintWatchlistMatch =
+  typeof osintWatchlistMatches.$inferInsert;

@@ -11,6 +11,7 @@ import {
   LogIn,
   LogOut,
   BarChart3,
+  Radar,
 } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
@@ -71,6 +72,7 @@ export function Sidebar() {
     { path: '/', icon: Activity, label: 'Overview' },
     { path: '/firehose', icon: Sparkles, label: 'Firehose Monitor' },
     { path: '/activity', icon: BarChart3, label: 'Activity Analytics' },
+    { path: '/osint', icon: Radar, label: 'OSINT Intelligence' },
     { path: '/database', icon: Database, label: 'Database Schema' },
     { path: '/api', icon: Terminal, label: 'API Endpoints' },
     { path: '/lexicons', icon: BookOpen, label: 'Lexicon Validator' },

@@ -33,11 +33,23 @@ export interface CommitVerificationOp {
   cid?: string | CID | null;
 }
 
+export interface CommitProofMetadata {
+  commitCid: string;
+  rev: string;
+  mstRootCid: string;
+  prevDataCid: string | null;
+  sigBase64: string;
+  signingDidKey: string | null;
+  signatureVerified: boolean;
+  carSliceBase64: string | null;
+}
+
 export interface CommitVerificationResult {
   valid: boolean;
   reason?: string;
   rev?: string;
   signatureVerified?: boolean;
+  proof?: CommitProofMetadata;
 }
 
 export class CommitVerifierService {
@@ -183,6 +195,15 @@ export class CommitVerifierService {
         }
       }
 
+      const commitCid = car.root.toString();
+      const mstRootCid = commitObj.data.toString();
+      const prevDataCid = commitObj.prev ? commitObj.prev.toString() : null;
+      const sigBase64 = Buffer.from(commitObj.sig).toString('base64');
+      const carSliceBase64 =
+        blocks.byteLength <= 131072
+          ? Buffer.from(blocks).toString('base64')
+          : null;
+
       // Verify cryptographic ECDSA signature when DID signing key is resolvable (or strictly required)
       const didKey = await this.resolveRepoSigningDidKey(repo);
       if (didKey) {
@@ -198,6 +219,16 @@ export class CommitVerifierService {
           valid: true,
           rev: commitObj.rev,
           signatureVerified: true,
+          proof: {
+            commitCid,
+            rev: commitObj.rev,
+            mstRootCid,
+            prevDataCid,
+            sigBase64,
+            signingDidKey: didKey,
+            signatureVerified: true,
+            carSliceBase64,
+          },
         };
       }
 
@@ -213,11 +244,125 @@ export class CommitVerifierService {
         valid: true,
         rev: commitObj.rev,
         signatureVerified: false,
+        proof: {
+          commitCid,
+          rev: commitObj.rev,
+          mstRootCid,
+          prevDataCid,
+          sigBase64,
+          signingDidKey: null,
+          signatureVerified: false,
+          carSliceBase64,
+        },
       };
     } catch (error) {
       return {
         valid: false,
         reason: `CAR/MST verification error: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /**
+   * Re-verify an archived Repo v3 CAR slice, MST inclusion/non-inclusion proofs, and ECDSA signature
+   * independently on demand for OSINT chain-of-custody verification.
+   */
+  async reverifyArchivedCarProof(params: {
+    repoDid: string;
+    carSliceBase64: string;
+    signingDidKey?: string | null;
+    ops?: CommitVerificationOp[];
+  }): Promise<{
+    valid: boolean;
+    signatureVerified: boolean;
+    mstVerified: boolean;
+    commitCid?: string;
+    rev?: string;
+    mstRootCid?: string;
+    signingDidKey?: string | null;
+    verifiedOps?: Array<{
+      action: string;
+      path: string;
+      mstValue: string | null;
+      verified: boolean;
+    }>;
+    reason?: string;
+  }> {
+    try {
+      const blocks = new Uint8Array(
+        Buffer.from(params.carSliceBase64, 'base64')
+      );
+      const car = await readCarWithRoot(blocks);
+      const blockstore = new MemoryBlockstore(car.blocks);
+      const commitObj = await blockstore.readObj(car.root, def.commit);
+
+      if (commitObj.did !== params.repoDid) {
+        return {
+          valid: false,
+          signatureVerified: false,
+          mstVerified: false,
+          reason: `DID mismatch in archived CAR: expected ${params.repoDid}, got ${commitObj.did}`,
+        };
+      }
+
+      const mst = MST.load(blockstore, commitObj.data);
+      const verifiedOps: Array<{
+        action: string;
+        path: string;
+        mstValue: string | null;
+        verified: boolean;
+      }> = [];
+      let mstVerified = true;
+
+      for (const op of params.ops || []) {
+        if (!op.path) continue;
+        const foundCid = await mst.get(op.path);
+        const foundStr = foundCid ? foundCid.toString() : null;
+        let ok = true;
+        if (op.action === 'delete') {
+          ok = foundCid === null;
+        } else if (op.action === 'create' || op.action === 'update') {
+          const expectedStr =
+            typeof op.cid === 'string'
+              ? op.cid
+              : op.cid
+                ? op.cid.toString()
+                : '';
+          ok = Boolean(foundStr && (!expectedStr || foundStr === expectedStr));
+        }
+        if (!ok) mstVerified = false;
+        verifiedOps.push({
+          action: op.action,
+          path: op.path,
+          mstValue: foundStr,
+          verified: ok,
+        });
+      }
+
+      const effectiveKey =
+        params.signingDidKey ||
+        (await this.resolveRepoSigningDidKey(params.repoDid));
+      let signatureVerified = false;
+      if (effectiveKey) {
+        signatureVerified = await verifyCommitSig(commitObj, effectiveKey);
+      }
+
+      return {
+        valid: mstVerified && (effectiveKey ? signatureVerified : true),
+        signatureVerified,
+        mstVerified,
+        commitCid: car.root.toString(),
+        rev: commitObj.rev,
+        mstRootCid: commitObj.data.toString(),
+        signingDidKey: effectiveKey,
+        verifiedOps,
+      };
+    } catch (error) {
+      return {
+        valid: false,
+        signatureVerified: false,
+        mstVerified: false,
+        reason: error instanceof Error ? error.message : String(error),
       };
     }
   }

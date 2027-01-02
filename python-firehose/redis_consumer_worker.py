@@ -1484,6 +1484,142 @@ class EventProcessor:
         except Exception as e:
             logger.error(f"Error upserting generic record {uri}: {e}")
 
+    async def capture_osint_tombstone(
+        self,
+        conn: asyncpg.Connection,
+        uri: str,
+        repo: str,
+        collection: str,
+        rkey: str,
+        rev: Optional[str] = None,
+        commit_cid: Optional[str] = None,
+        seq: Optional[str] = None,
+    ):
+        """Archive deleted record snapshot into osint_tombstones when OSINT retention is enabled"""
+        if os.getenv("OSINT_RETENTION_ENABLED", "true").lower() == "false":
+            return
+        try:
+            last_cid: Optional[str] = None
+            orig_created: Optional[datetime] = None
+            snapshot: Optional[Dict[str, Any]] = None
+
+            if collection == "app.bsky.feed.post":
+                row = await conn.fetchrow(
+                    "SELECT cid, text, langs, facets, embed, tags, parent_uri, root_uri, created_at FROM posts WHERE uri = $1",
+                    uri,
+                )
+                if row:
+                    last_cid = row["cid"]
+                    orig_created = row["created_at"]
+                    snapshot = {
+                        "$type": "app.bsky.feed.post",
+                        "text": row["text"],
+                        "langs": row["langs"],
+                        "parentUri": row["parent_uri"],
+                        "rootUri": row["root_uri"],
+                        "createdAt": row["created_at"].isoformat() if row["created_at"] else None,
+                    }
+            elif collection == "app.bsky.graph.follow":
+                row = await conn.fetchrow(
+                    "SELECT follower_did, following_did, created_at FROM follows WHERE uri = $1",
+                    uri,
+                )
+                if row:
+                    orig_created = row["created_at"]
+                    snapshot = {
+                        "$type": "app.bsky.graph.follow",
+                        "followerDid": row["follower_did"],
+                        "subject": row["following_did"],
+                    }
+            else:
+                row = await conn.fetchrow(
+                    "SELECT cid, record_type, record, created_at FROM generic_records WHERE uri = $1",
+                    uri,
+                )
+                if row:
+                    last_cid = row["cid"]
+                    orig_created = row["created_at"]
+                    rec_val = row["record"]
+                    snapshot = json.loads(rec_val) if isinstance(rec_val, str) else rec_val
+
+            await conn.execute(
+                """
+                INSERT INTO osint_tombstones (
+                    uri, repo_did, collection, rkey, last_cid, record_snapshot,
+                    original_created_at, deleted_in_rev, delete_commit_cid, delete_seq
+                )
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+                """,
+                uri,
+                repo,
+                collection,
+                rkey,
+                last_cid,
+                json.dumps(snapshot) if snapshot is not None else None,
+                orig_created,
+                rev,
+                commit_cid,
+                str(seq) if seq is not None else None,
+            )
+        except Exception as e:
+            logger.debug(f"OSINT tombstone capture skipped for {uri}: {e}")
+
+    async def record_osint_commit_proof(
+        self,
+        conn: asyncpg.Connection,
+        event_data: Dict[str, Any],
+    ):
+        """Archive verified commit proof metadata into osint_commit_proofs"""
+        if os.getenv("OSINT_RETENTION_ENABLED", "true").lower() == "false":
+            return
+        repo = event_data.get("repo")
+        proof = event_data.get("proof") if isinstance(event_data.get("proof"), dict) else {}
+        commit_cid = proof.get("commitCid") or event_data.get("commitCid")
+        rev = proof.get("rev") or event_data.get("rev")
+        if not repo or not commit_cid or not rev:
+            return
+        try:
+            ops_summary = [
+                {
+                    "action": str(o.get("action") or ""),
+                    "path": str(o.get("path") or ""),
+                    "cid": o.get("cid"),
+                }
+                for o in event_data.get("ops", [])
+                if isinstance(o, dict)
+            ]
+            relay_time = (
+                self.safe_date(event_data.get("time"))
+                if isinstance(event_data.get("time"), str)
+                else None
+            )
+            await conn.execute(
+                """
+                INSERT INTO osint_commit_proofs (
+                    repo_did, commit_cid, rev, since_rev, mst_root_cid, prev_data_cid,
+                    sig_base64, signing_did_key, signature_verified, seq, ops_summary,
+                    car_slice_base64, relay_time
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
+                ON CONFLICT (repo_did, commit_cid) DO NOTHING
+                """,
+                repo,
+                commit_cid,
+                rev,
+                event_data.get("since"),
+                proof.get("mstRootCid"),
+                proof.get("prevDataCid"),
+                proof.get("sigBase64"),
+                proof.get("signingDidKey"),
+                bool(proof.get("signatureVerified", False)),
+                str(event_data["seq"]) if event_data.get("seq") is not None else None,
+                json.dumps(ops_summary),
+                proof.get("carSliceBase64"),
+                relay_time,
+            )
+        except Exception as e:
+            logger.debug(f"OSINT commit proof archive skipped for {repo}: {e}")
+
     async def process_delete(
         self,
         conn: asyncpg.Connection,
@@ -1654,6 +1790,7 @@ class EventProcessor:
             return
 
         async with self.db.acquire() as conn:
+            await self.record_osint_commit_proof(conn, event_data)
             if isinstance(rev, str) and rev:
                 prev_rev = await conn.fetchval(
                     "SELECT repo_rev FROM users WHERE did = $1",
@@ -1782,6 +1919,18 @@ class EventProcessor:
                                 await self.process_generic_record(conn, uri, cid or uri, repo, record)
 
                         elif action == "delete":
+                            rkey_part = "/".join(path.split("/")[1:])
+                            proof_obj = event_data.get("proof") if isinstance(event_data.get("proof"), dict) else {}
+                            await self.capture_osint_tombstone(
+                                conn,
+                                uri,
+                                repo,
+                                collection,
+                                rkey_part,
+                                rev=rev if isinstance(rev, str) else None,
+                                commit_cid=proof_obj.get("commitCid") or event_data.get("commitCid"),
+                                seq=event_data.get("seq"),
+                            )
                             await self.process_delete(conn, uri, collection)
 
                 except Exception as e:
@@ -1816,6 +1965,7 @@ class EventProcessor:
         async with self.db.acquire() as conn:
             try:
                 if handle:
+                    prev_handle = await conn.fetchval("SELECT handle FROM users WHERE did = $1", did)
                     await conn.execute(
                         """
                         INSERT INTO users (
@@ -1833,6 +1983,24 @@ class EventProcessor:
                         did,
                         handle,
                     )
+                    if (
+                        os.getenv("OSINT_RETENTION_ENABLED", "true").lower() != "false"
+                        and handle != prev_handle
+                    ):
+                        clean_prev = (
+                            prev_handle
+                            if prev_handle and prev_handle != "handle.invalid"
+                            else None
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO osint_identity_events (did, event_type, handle, previous_handle)
+                            VALUES ($1, 'handle_change', $2, $3)
+                            """,
+                            did,
+                            handle,
+                            clean_prev,
+                        )
                     if self.redis_client:
                         try:
                             async for key in self.redis_client.scan_iter(match=f"hydration:post:at://{did}/*"):

@@ -272,14 +272,27 @@ const embedScrapeCache = new Map<
   }
 >();
 
+const HTML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+};
+
 function decodeHtmlEntities(input: string): string {
   return input
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
+    .replace(
+      /&(?:amp|lt|gt|quot|apos|#39|#(\d{1,7}));/g,
+      (full, dec: string | undefined) => {
+        if (dec !== undefined) {
+          const cp = Number(dec);
+          return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+        }
+        return HTML_ENTITY_MAP[full] ?? full;
+      }
+    )
     .trim();
 }
 

@@ -62,6 +62,7 @@ import {
   chatModEventsEmitter,
 } from './services/xrpc/services/chat-service';
 import { registerOzoneRoutes } from './services/xrpc/services/ozone-service';
+import { registerOsintRoutes } from './services/xrpc/services/osint-service';
 import { dataLoaderMiddleware } from './middleware/dataloader';
 
 export async function registerRoutes(app: Express): Promise<Server> {
@@ -712,12 +713,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         res.send(processed.buffer);
       } catch (error) {
         console.error('[BLOB_PROXY] Error:', error);
-        const errorMessage =
-          error instanceof Error ? error.message : 'Unknown error';
-        res
-          .status(500)
-          .type('text/plain')
-          .send(`Internal server error: ${errorMessage}`);
+        res.status(500).type('text/plain').send('Internal server error');
       }
     }
   );
@@ -4210,6 +4206,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Built-in tools.ozone.* Moderation Protocol Service (85 endpoints)
   registerOzoneRoutes(app);
+
+  // Built-in tools.aurora.osint.* Intelligence, Provenance & Forensics Service
+  registerOsintRoutes(app);
 
   // XRPC Proxy Middleware - catch-all for unhandled authenticated requests
   app.use(xrpcProxyMiddleware);
